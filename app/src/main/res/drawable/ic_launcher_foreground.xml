@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Shield outline -->
+    <path
+        android:fillColor="#FF111C2E"
+        android:strokeColor="#FF38BDF8"
+        android:strokeWidth="3.5"
+        android:pathData="M54,22 L78,31 L78,53 C78,68 68,80 54,86 C40,80 30,68 30,53 L30,31 Z" />
+    <!-- Radar arcs inside shield -->
+    <path
+        android:strokeColor="#FF34D399"
+        android:strokeWidth="2.8"
+        android:strokeLineCap="round"
+        android:pathData="M42,50 A14,14 0 0,1 66,50" />
+    <path
+        android:strokeColor="#FF38BDF8"
+        android:strokeWidth="2.8"
+        android:strokeLineCap="round"
+        android:pathData="M47,56 A8,8 0 0,1 61,56" />
+    <!-- Center node -->
+    <path
+        android:fillColor="#FF34D399"
+        android:pathData="M54,60 m-4,0 a4,4 0 1,0 8,0 a4,4 0 1,0 -8,0" />
+</vector>
