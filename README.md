@@ -1,6 +1,6 @@
-# LAN Audit 4.9.4 Beta 1
+# LAN Audit 4.9.10 Beta 1
 
-[Download the signed Android APK](LAN-Audit-4.9.4-beta1.apk?raw=true) · [SHA-256](SHA256SUMS.txt) · [Source and feedback](https://github.com/AtomSmasher-design/lan-audit)
+[Download the signed Android APK](LAN-Audit-4.9.10-beta1.apk?raw=true) · [SHA-256](SHA256SUMS.txt) · [Source and feedback](https://github.com/AtomSmasher-design/lan-audit)
 
 Android 8 or newer. For personal use on networks you own or have permission to assess. Direct connections are the default. Shizuku and VPN checks are optional. Please remove network identifiers and personal details from bug reports.
 
