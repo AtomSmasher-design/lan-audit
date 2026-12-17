@@ -4,7 +4,7 @@
 
 Find out which devices appeared on your home network, compare Wi-Fi coverage between rooms and keep a record of connection problems. Start with a local audit, review the devices you recognise and save a baseline to compare with your next audit.
 
-[Download the signed beta](https://github.com/AtomSmasher-design/lan-audit/releases/tag/v4.9.4-beta.1) · [Report a bug](https://github.com/AtomSmasher-design/lan-audit/issues/new/choose) · [Personal-use licence](LICENSE)
+[Download the signed beta](https://github.com/AtomSmasher-design/lan-audit/raw/e2092b28093a0628c5ef2b4993b4b7f19f1dddb3/LAN-Audit-4.9.4-beta1.apk) · [Verify the download](https://github.com/AtomSmasher-design/lan-audit/tree/e2092b28093a0628c5ef2b4993b4b7f19f1dddb3) · [Report a bug](https://github.com/AtomSmasher-design/lan-audit/issues/new/choose) · [Personal-use licence](LICENSE)
 
 ## First run
 
@@ -36,7 +36,7 @@ Use JDK 17, Android SDK 35 and the included Gradle wrapper. On Windows use gradl
     ./gradlew testPersonalDebugUnitTest testPublicCandidateDebugUnitTest
     ./gradlew assemblePublicCandidateRelease
 
-Without your own signing configuration the release build is unsigned. The official public package is com.lanaudit.publicapp. Compare the downloaded APK with SHA256SUMS.txt and the signing certificate fingerprint in the release notes.
+Without your own signing configuration the release build is unsigned. The official public package is com.lanaudit.publicapp. Compare the downloaded APK with SHA256SUMS.txt and the signing certificate fingerprint on the download verification page.
 
 ## Credits and terms
 
