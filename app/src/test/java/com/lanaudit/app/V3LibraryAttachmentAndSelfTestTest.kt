@@ -123,14 +123,14 @@ class V3LibraryAttachmentAndSelfTestTest {
                     qrOpaqueId = "LA-ASSET-0123456789ABCDEF",
                     name = "Workstation Laptop",
                     category = AssetCategory.LAPTOP,
-                    serialNumber = "SN-PRIVATE-999"
+                    serialNumber = "TEST-SERIAL"
                 )
             )
             repo.saveRouterMaintenance(
                 RouterMaintenanceRecord(id = "rm1", routerName = "Travel Router", updatedAtEpochMs = System.currentTimeMillis())
             )
 
-            val pw = "BackupPass-2026!".toCharArray()
+            val pw = java.util.UUID.randomUUID().toString().toCharArray()
             val withoutAssetsBytes = repo.createEncryptedBackupBytes(
                 passphrase = pw.copyOf(),
                 options = SelectiveBackupOptions(includeAssets = false, includeMaintenanceAndBroadband = true)
@@ -146,10 +146,11 @@ class V3LibraryAttachmentAndSelfTestTest {
     }
 
     @Test
-    fun appSelfTestRunnerPassesAll10ChecksInIsolatedSandbox() = runBlocking {
+    fun appSelfTestRunnerPassesFullSuiteInIsolatedSandbox() = runBlocking {
         val dir = Files.createTempDirectory("selftest_parent").toFile()
         try {
             val report = AppSelfTestRunner.runAll(dir)
+        assertEquals(AppSelfTestRunner.CHECK_COUNT, report.results.size)
             assertEquals(12, report.results.size)
             report.results.forEach { check ->
                 assertTrue("Self-test '${check.name}' failed: ${check.detail}", check.passed)

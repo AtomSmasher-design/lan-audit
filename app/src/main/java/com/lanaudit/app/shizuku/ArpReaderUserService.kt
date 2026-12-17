@@ -30,8 +30,7 @@ class ArpReaderUserService : IArpReaderService.Stub {
                 .redirectErrorStream(true)
                 .start()
             val text = process.inputStream.bufferedReader().use { it.readText() }
-            process.waitFor()
-            if (text.isNotBlank()) {
+            if (process.waitFor() == 0 && text.isNotBlank()) {
                 output.appendLine("#IP_NEIGH")
                 output.appendLine(text)
             }

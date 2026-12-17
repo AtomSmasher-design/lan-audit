@@ -87,6 +87,7 @@ import kotlin.math.roundToInt
 @Composable
 fun HistoryScreen(
     uiState: LanAuditUiState,
+    modifier: Modifier = Modifier,
     initialSubTab: Int = 0,
     onLoadSnapshot: (ScanHistoryEntry) -> Unit,
     onExportSnapshot: (ScanHistoryEntry) -> Unit,
@@ -98,8 +99,7 @@ fun HistoryScreen(
     onMarkNotificationReviewed: (String) -> Unit,
     onDismissNotification: (String) -> Unit,
     onSnoozeNotifications: (Int) -> Unit,
-    onClearNotifications: () -> Unit,
-    modifier: Modifier = Modifier
+    onClearNotifications: () -> Unit
 ) {
     var subTab by remember(initialSubTab) { mutableIntStateOf(initialSubTab) }
 

@@ -23,12 +23,12 @@ object ArpTableReader {
         """^(\d{1,3}(?:\.\d{1,3}){3})\s+\S+\s+\S+\s+([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})\s+"""
     )
 
-    suspend fun readEntries(shizukuBridge: ShizukuArpBridge): Map<String, ArpEntry> =
+    suspend fun readEntries(shizukuBridge: ShizukuArpBridge, gateway: String?): Map<String, ArpEntry> =
         withContext(Dispatchers.IO) {
             val result = linkedMapOf<String, ArpEntry>()
 
-            // 1. Shizuku privileged neighbor reader (works reliably on Android 10–15)
-            val shizukuRaw = shizukuBridge.readNeighborTableRaw()
+            // 1. Shizuku privileged neighbor reader
+            val shizukuRaw = shizukuBridge.readNeighborTableRaw(gateway)
             if (!shizukuRaw.isNullOrBlank()) {
                 for ((ip, mac) in parseCombinedNeighborOutput(shizukuRaw)) {
                     result[ip] = ArpEntry(ip, mac, "ARP/Shizuku")

@@ -341,9 +341,9 @@ fun AppHealthSelfTestScreen(
             }
 
             item(key = "selftest_ctrl") {
-                V3Card(title = "Isolated Live Self-Test Suite (10 Checks)") {
+                V3Card(title = "Isolated Live Self-Test Suite (${com.lanaudit.app.diagnostics.AppSelfTestRunner.CHECK_COUNT} Checks)") {
                     Text(
-                        text = "Runs live verification of ephemeral AES-256-GCM crypto, atomic persistence, portable LAB4 backup + fresh-key restore, attachment stage/rollback recovery, baseline matching, security scoring, redaction canaries, QR round-trip, honest 80% outage maths, and diagnostic/power maths inside an isolated temporary cache folder. Never touches production keys or live records.",
+                        text = "Runs live verification of ephemeral AES-256-GCM crypto, atomic persistence, portable LAB4 backup + fresh-key restore, attachment stage/rollback recovery, baseline matching, security scoring, redaction canaries, QR round-trip, honest 80% outage maths, diagnostic and power maths, subnet planning and Wi-Fi signal modelling inside an isolated temporary cache folder. Never touches production keys or live records.",
                         style = MaterialTheme.typography.bodySmall,
                         color = AuditColors.TextSecondary
                     )
@@ -363,7 +363,7 @@ fun AppHealthSelfTestScreen(
                         } else {
                             Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Run 10 Isolated Self-Tests")
+                            Text("Run ${com.lanaudit.app.diagnostics.AppSelfTestRunner.CHECK_COUNT} Isolated Self-Tests")
                         }
                     }
                     Spacer(Modifier.height(6.dp))

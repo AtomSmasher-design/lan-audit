@@ -331,7 +331,7 @@ fun GlobalSearchDialog(
             Triple("Tool", "Reports & Guest Wi-Fi QR", "Full/redacted PDF, CSV, JSON & offline Guest QR card") to { onOpenSecondary(SecondaryScreen.ReportsAndGuestQr) },
             Triple("Tool", "Encrypted Backups & Recovery", "Portable LAB4 passphrase backups & selective merge restore") to { onOpenSecondary(SecondaryScreen.BackupsRecovery) },
             Triple("Tool", "Privacy Centre", "Encryption state, master external switch & granular delete") to { onOpenSecondary(SecondaryScreen.PrivacyCentre) },
-            Triple("Tool", "App Health & Isolated Self-Test", "10 isolated local self-tests & signing fingerprint") to { onOpenSecondary(SecondaryScreen.AppHealth) },
+            Triple("Tool", "App Health & Isolated Self-Test", "${com.lanaudit.app.diagnostics.AppSelfTestRunner.CHECK_COUNT} isolated local self-tests & signing fingerprint") to { onOpenSecondary(SecondaryScreen.AppHealth) },
             Triple("Tool", "Settings & Dashboard Layout", "Card order, battery mode, auto-lock & accessibility") to { onOpenSecondary(SecondaryScreen.Settings) }
         )
     }

@@ -16,6 +16,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import rikka.shizuku.Shizuku
+import kotlinx.coroutines.sync.withLock
+import com.lanaudit.app.network.ArpTableReader
 
 class ShizukuArpBridge(private val context: Context) {
 
@@ -25,6 +27,12 @@ class ShizukuArpBridge(private val context: Context) {
             "https://play.google.com/store/apps/details?id=moe.shizuku.privileged.api"
         private const val REQUEST_CODE_SHIZUKU = 4107
     }
+
+    private val lock = kotlinx.coroutines.sync.Mutex()
+    private val _lookup = MutableStateFlow(MacLookup())
+    val lookup = _lookup.asStateFlow()
+    private val readerPrefs = context.getSharedPreferences("local_reader_choice", Context.MODE_PRIVATE)
+    @Volatile private var preferCompatibility = readerPrefs.getBoolean("compatibility", false)
 
     private val _state = MutableStateFlow(computeState())
     val state: StateFlow<ShizukuState> = _state.asStateFlow()
@@ -55,6 +63,9 @@ class ShizukuArpBridge(private val context: Context) {
 
     fun refreshState(): ShizukuState {
         val next = computeState()
+        if (next != ShizukuState.READY) {
+            _lookup.value = MacLookup()
+        }
         _state.value = next
         return next
     }
@@ -104,9 +115,69 @@ class ShizukuArpBridge(private val context: Context) {
         return if (granted) ShizukuState.READY else ShizukuState.PERMISSION_REQUIRED
     }
 
-    suspend fun readNeighborTableRaw(): String? = withContext(Dispatchers.IO) {
-        if (refreshState() != ShizukuState.READY) return@withContext null
+    // Fixed, read-only fallback for Shizuku versions exposing the older process API.
+    // Requires the same user-granted Shizuku permission as the regular service.
+    private fun compatibilityRead(): String? {
+        val server = moe.shizuku.server.IShizukuService.Stub.asInterface(Shizuku.getBinder()) ?: return null
+        val process = server.newProcess(arrayOf("/system/bin/cat", "/proc/net/arp"), null, null)
+            ?: return null
+        return try {
+            val text = android.os.ParcelFileDescriptor.AutoCloseInputStream(process.inputStream)
+                .bufferedReader().use { it.readText() }
+            text.takeIf { process.waitFor() == 0 && it.contains("HW address") }
+        } finally {
+            runCatching { process.destroy() }
+        }
+    }
 
+    suspend fun readNeighborTableRaw(gateway: String?): String? = withContext(Dispatchers.IO) {
+        lock.withLock {
+            if (refreshState() != ShizukuState.READY) return@withLock null
+            _lookup.value = MacLookup(busy = true)
+            var failure = "Reader disconnected"
+            var raw: String? = null
+            var compatibility = false
+            try {
+                for (legacy in listOf(preferCompatibility, !preferCompatibility)) {
+                    if (refreshState() != ShizukuState.READY) return@withLock null
+                    val attempt = try {
+                        if (legacy) compatibilityRead() else readService()
+                    } catch (cancel: kotlinx.coroutines.CancellationException) {
+                        throw cancel
+                    } catch (e: Exception) {
+                        if (!legacy) failure = when (e) {
+                            is SecurityException -> "Reader permission denied"
+                            is ReaderTimeout -> "Reader timed out after 30 s"
+                            else -> "Reader connection failed"
+                        }
+                        null
+                    }
+                    if (!attempt.isNullOrBlank()) {
+                        val entries = ArpTableReader.parseCombinedNeighborOutput(attempt)
+                        if (entries.isNotEmpty() || attempt.contains("HW address") || attempt.contains("#IP_NEIGH")) {
+                            if (raw == null || entries.isNotEmpty()) {
+                                raw = if (raw == null) attempt else raw + "\n" + attempt
+                                compatibility = compatibility || legacy
+                            }
+                            if (entries.isNotEmpty() && (gateway.isNullOrBlank() || gateway in entries)) {
+                                preferCompatibility = legacy
+                                readerPrefs.edit().putBoolean("compatibility", legacy).apply()
+                                break
+                            }
+                        } else if (!legacy) failure = "Neighbour table unavailable"
+                    }
+                }
+                if (refreshState() != ShizukuState.READY) return@withLock null
+                _lookup.value = MacLookup.result(raw, gateway, compatibility, failure)
+                raw
+            } finally {
+                if (_lookup.value.busy) _lookup.value = MacLookup()
+            }
+        }
+    }
+
+    private class ReaderTimeout : Exception()
+    private suspend fun readService(): String? {
         val deferred = CompletableDeferred<IArpReaderService?>()
         val args = Shizuku.UserServiceArgs(
             ComponentName(BuildConfig.APPLICATION_ID, ArpReaderUserService::class.java.name)
@@ -132,12 +203,11 @@ class ShizukuArpBridge(private val context: Context) {
             }
         }
 
-        try {
+        return try {
             Shizuku.bindUserService(args, connection)
-            val service = withTimeoutOrNull(4500L) { deferred.await() }
-            service?.let { runCatching { it.readNeighborTable() }.getOrNull() }
-        } catch (_: Throwable) {
-            null
+            val connected = withTimeoutOrNull(30_000L) { Result.success(deferred.await()) }
+                ?: throw ReaderTimeout()
+            connected.getOrNull()?.readNeighborTable()
         } finally {
             runCatching { Shizuku.unbindUserService(args, connection, true) }
         }
@@ -151,3 +221,4 @@ class ShizukuArpBridge(private val context: Context) {
         }
     }
 }
+

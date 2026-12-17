@@ -57,6 +57,7 @@ import javax.crypto.spec.GCMParameterSpec
  * user audit records!
  */
 object AppSelfTestRunner {
+    const val CHECK_COUNT = 12
 
     /**
      * Generates a fresh ephemeral AES-256-GCM [StoreCryptoEngine] held strictly in RAM

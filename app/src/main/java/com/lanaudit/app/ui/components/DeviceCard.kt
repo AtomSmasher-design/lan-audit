@@ -107,13 +107,13 @@ fun DeviceCard(
                             text = device.displayName,
                             style = MaterialTheme.typography.titleSmall,
                             color = AuditColors.TextPrimary,
-                            maxLines = 1,
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false)
                         )
                         Spacer(Modifier.width(6.dp))
                         val (trustFg, trustBg) = trustColors(device.trust)
-                        StatusPill(device.trust.displayLabel, trustFg, trustBg)
+                        StatusPill(if (device.trust == TrustClassification.UNKNOWN) "Unreviewed" else device.trust.displayLabel, trustFg, trustBg)
                     }
 
                     Spacer(Modifier.height(2.dp))
@@ -145,9 +145,14 @@ fun DeviceCard(
                 }
             }
 
+            Spacer(Modifier.height(6.dp))
+            Text(com.lanaudit.app.model.DeviceNames.reason(device),
+                style = MaterialTheme.typography.bodySmall, color = AuditColors.TextSecondary)
             val metaBits = listOfNotNull(
-                device.vendor?.takeIf { it != device.displayName },
-                device.category.displayLabel,
+                com.lanaudit.app.model.DeviceNames.adapter(device)?.takeUnless {
+                    device.displayName.contains(it, true) || com.lanaudit.app.model.DeviceNames.reason(device).contains(it, true)
+                }?.let { "Adapter: $it" },
+                device.category.displayLabel.takeUnless { device.category == DeviceCategory.UNKNOWN || device.displayName == device.category.displayLabel },
                 device.ownerLabel.takeIf { it.isNotBlank() }?.let { "Owner: $it" },
                 device.locationRoom.takeIf { it.isNotBlank() }
             )

@@ -135,13 +135,21 @@ class NetworkInfoProvider(private val context: Context) {
             else -> null
         }
 
-        val rawSsid = runCatching { wifiInfo?.ssid }.getOrNull()
+        val permission = context.checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        @Suppress("DEPRECATION")
+        val fallbackInfo = if (permission && (isWifi || isVpn)) runCatching { wm?.connectionInfo }.getOrNull() else null
+        val rawSsid = if (permission) listOf(wifiInfo, fallbackInfo).firstNotNullOfOrNull { info ->
+            runCatching { info?.ssid }.getOrNull()?.takeIf { it.isNotBlank() && !it.equals("<unknown ssid>", true) && it != "\"\"" }
+        } else null
         val cleanSsid = rawSsid
             ?.removePrefix("\"")
             ?.removeSuffix("\"")
             ?.takeIf { it.isNotBlank() && it != "<unknown ssid>" }
 
-        val rawBssid = runCatching { wifiInfo?.bssid }.getOrNull()
+        val rawBssid = if (permission) listOf(wifiInfo, fallbackInfo).firstNotNullOfOrNull { info ->
+            runCatching { info?.bssid }.getOrNull()?.takeUnless { it.isBlank() || it == "02:00:00:00:00:00" || it == "00:00:00:00:00:00" }
+        } else null
         val cleanBssid = rawBssid
             ?.uppercase()
             ?.takeIf { it.isNotBlank() && it != "02:00:00:00:00:00" && it != "00:00:00:00:00:00" }

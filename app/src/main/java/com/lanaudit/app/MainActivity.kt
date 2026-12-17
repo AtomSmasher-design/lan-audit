@@ -74,8 +74,9 @@ class MainActivity : FragmentActivity() {
     private var pendingImageIsQrScan: Boolean = false
 
     private val locationPermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { permissions ->
+        val granted = permissions[Manifest.permission.ACCESS_FINE_LOCATION] == true
         hasLocationPermission = granted
         viewModel.setLocationPermissionGranted(granted)
     }
@@ -318,7 +319,7 @@ class MainActivity : FragmentActivity() {
                         canAuthenticateDevice = queryDeviceAuthAvailability() == AuthAvailability.AVAILABLE,
                         onRequestLocationPermission = {
                             viewModel.markLaunchingExternalPicker()
-                            locationPermissionLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION)
+                            locationPermissionLauncher.launch(arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION))
                         },
                         onOpenUrl = { url -> openExternalUrl(url) },
                         onOpenRtspExternal = { rtspUrl -> openRtspInPlayer(rtspUrl) },

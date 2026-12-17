@@ -160,6 +160,24 @@ fun DeviceDetailScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             // 1. Trust Classification & Category Override
+            item(key = "device_name") {
+                SectionCard(title = "Device name") {
+                    Text(com.lanaudit.app.model.DeviceNames.reason(device), style = MaterialTheme.typography.bodySmall)
+                    OutlinedTextField(value = customLabel, onValueChange = { customLabel = it },
+                        label = { Text("Name you recognise") }, placeholder = { Text("e.g. Hallway Wi-Fi extender") },
+                        singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(10.dp))
+                    Button(onClick = { onSaveDeviceDetails(customLabel.trim(), ownerLabel, locationRoom, userNotes) },
+                        enabled = customLabel.trim() != device.customLabel) { Text("Save name") }
+                    Text("Naming a device leaves its trust setting unchanged.", style = MaterialTheme.typography.bodySmall)
+                    if (com.lanaudit.app.model.DeviceNames.possibleCamera(device)) {
+                        Text("This manufacturer also makes other products. Confirm only if you recognise this camera.", style = MaterialTheme.typography.bodySmall)
+                        OutlinedButton(onClick = { onUpdateCategory(DeviceCategory.CAMERA) }) { Text("Confirm as camera") }
+                    }
+                    if (device.identityScope == null || com.lanaudit.app.model.IdentityMemory.mac(device.mac) == null) {
+                        Text("This name applies to this audit only. A network and device address are needed to remember it.", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
             item(key = "trust_and_category") {
                 SectionCard(title = "Trust & Classification") {
                     Text("Trust Status", style = MaterialTheme.typography.labelMedium, color = AuditColors.TextSecondary)
@@ -209,8 +227,8 @@ fun DeviceDetailScreen(
             item(key = "identity") {
                 SectionCard(title = "Identity & Observation History") {
                     DetailRow("IP Address", device.ip)
-                    DetailRow("MAC Address", device.mac ?: "Unavailable (enable Shizuku or import client list)")
-                    DetailRow("Manufacturer (OUI)", device.vendor ?: "Unknown (adapter vendor only)")
+                    DetailRow("MAC Address", device.mac ?: "Unavailable in this inventory. Test MAC access on Home, then run a new scan.")
+                    DetailRow("Adapter manufacturer", com.lanaudit.app.model.DeviceNames.adapter(device) ?: "Not identifiable from this address")
                     device.hostname?.takeIf { it != device.ip }?.let { DetailRow("Hostname", it) }
                     device.netBiosName?.let { DetailRow("NetBIOS Name", it) }
                     if (device.mdnsNames.isNotEmpty()) DetailRow("mDNS Names", device.mdnsNames.joinToString(", "))
@@ -547,8 +565,7 @@ fun DeviceDetailScreen(
 
             // 7. Device Alias, Owner, Room & Personal Notes
             item(key = "custom_notes") {
-                SectionCard(title = "Alias, Owner, Room & Audit Notes") {
-                    OutlinedTextField(value = customLabel, onValueChange = { customLabel = it }, label = { Text("Custom Name") }, singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(10.dp))
+                SectionCard(title = "Owner, Room & Audit Notes") {
                     Spacer(Modifier.height(8.dp))
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(value = ownerLabel, onValueChange = { ownerLabel = it }, label = { Text("Owner") }, singleLine = true, modifier = Modifier.weight(1f), shape = RoundedCornerShape(10.dp))

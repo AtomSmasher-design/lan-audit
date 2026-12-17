@@ -185,13 +185,18 @@ fun RouterDashboardScreen(
                         }
 
                         RouterAttrRow("Gateway IP", net.gatewayIp ?: gateway?.ip ?: "Unavailable", if (net.gatewayIp != null) VerificationState.CONFIRMED else VerificationState.PREVIOUSLY_OBSERVED)
-                        RouterAttrRow("Manufacturer", gateway?.ssdpInfo?.manufacturer ?: gateway?.vendor ?: "Unknown", when {
-                            gateway?.ssdpInfo?.manufacturer != null -> VerificationState.OBSERVED
-                            gateway?.vendor != null -> VerificationState.INFERRED
+                        val reportedBrand = com.lanaudit.app.model.InventoryNames.clean(gateway?.ssdpInfo?.manufacturer)
+                        val brand = gateway?.let { com.lanaudit.app.model.DeviceNames.gatewayBrand(it) }
+                        RouterAttrRow("Router brand", brand ?: "Not identified", when {
+                            reportedBrand != null -> VerificationState.OBSERVED
+                            brand != null -> VerificationState.INFERRED
                             else -> VerificationState.UNKNOWN
                         })
+                        gateway?.let { com.lanaudit.app.model.DeviceNames.adapter(it) }?.let {
+                            RouterAttrRow("Adapter registration", it, VerificationState.INFERRED)
+                        }
                         RouterAttrRow("Model", gateway?.ssdpInfo?.modelName ?: gateway?.ssdpInfo?.friendlyName ?: "Unknown (check router label/UI)", if (gateway?.ssdpInfo?.modelName != null) VerificationState.OBSERVED else VerificationState.UNKNOWN)
-                        RouterAttrRow("Gateway MAC", gateway?.mac ?: "Unavailable (enable Shizuku or import client list)", if (gateway?.mac != null) VerificationState.OBSERVED else VerificationState.UNAVAILABLE)
+                        RouterAttrRow("Gateway MAC", gateway?.mac ?: "Unavailable in this inventory. Test MAC access on Home, then run a new scan.", if (gateway?.mac != null) VerificationState.OBSERVED else VerificationState.UNAVAILABLE)
                         RouterAttrRow("Hostname", gateway?.hostname?.takeIf { it != gateway.ip } ?: "Unavailable", if (!gateway?.hostname.isNullOrBlank() && gateway?.hostname != gateway?.ip) VerificationState.OBSERVED else VerificationState.UNAVAILABLE)
                         val title = gateway?.openPorts?.firstNotNullOfOrNull { it.httpTitle }
                         RouterAttrRow("HTTP Page Title", title ?: "Not observed", if (title != null) VerificationState.OBSERVED else VerificationState.UNAVAILABLE)

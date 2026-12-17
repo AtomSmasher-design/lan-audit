@@ -1,4 +1,4 @@
-# Third-Party Notices & Attributions — LAN Audit v4.9.4 Beta 1
+# Third-Party Notices & Attributions — LAN Audit v4.9.10 Beta 1
 
 LAN Audit compiles strictly against maintained open-source Android/Kotlin dependencies with zero analytics or proprietary telemetry SDKs.
 
@@ -37,3 +37,7 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+## Offline MAC assignments
+
+Source: IEEE Registration Authority public MA-L, MA-M, MA-S and IAB listings (https://standards.ieee.org/products-programs/regauth/), retrieved 17 December 2026. The app includes 58,683 prefix/organisation pairs, omitting postal addresses, private and ambiguous assignments. Matches use the longest available prefix. A match identifies a registered organisation, not a guarantee of a specific product. The app does not query IEEE at runtime. No IEEE endorsement is implied.

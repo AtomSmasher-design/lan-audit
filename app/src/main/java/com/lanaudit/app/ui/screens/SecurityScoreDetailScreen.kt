@@ -148,7 +148,7 @@ fun SecurityScoreDetailScreen(
                                 ) {
                                     Text("${cat.category.displayLabel} (${cat.weight}%)", style = MaterialTheme.typography.titleSmall, color = AuditColors.TextPrimary)
                                     Text(
-                                        text = "Coverage ${cat.coveragePercent}%  •  %.1f/%.0f".format(cat.earnedPoints, cat.weight.toDouble()),
+                                        text = coverageLabel(cat.coveragePercent, cat.earnedPoints, cat.weight),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = AuditColors.Cyan
                                     )
@@ -235,3 +235,6 @@ private fun ExpandableFindingCard(finding: SecurityFinding, dateStr: String) {
         }
     }
 }
+
+internal fun coverageLabel(coverage: Int, earned: Double, weight: Int): String =
+    "Coverage $coverage% \u00b7 " + "%.1f".format(java.util.Locale.UK, earned) + "/$weight"

@@ -35,31 +35,13 @@ object DeviceClassifier {
         "dropcam" to "Nest"
     )
 
-    private val genericCameraKeywords = listOf(
-        "ipcam", "ipc-", "webcam", "camera", "doorbell", "chime", "nvr", "dvr", "onvif", "rtsp", "cctv"
-    )
-
-    private val routerKeywords = listOf(
-        "router", "gateway", "openwrt", "dd-wrt", "asuswrt", "netgear", "tp-link", "archer",
-        "deco", "linksys", "eero", "unifi", "ubnt", "mikrotik", "fritz", "orbi", "nighthawk",
-        "arris", "technicolor", "sagemcom", "xfinity", "fios", "modem", "internetgatewaydevice"
-    )
-
-    private val printerKeywords = listOf("printer", "laserjet", "officejet", "deskjet", "epson", "canon", "brother", "_ipp._tcp")
-    private val tvKeywords = listOf("bravia", "webos", "tizen", "roku", "firetv", "appletv", "chromecast", "googlecast", "smarttv", "androidtv", "_googlecast._tcp")
-    private val speakerKeywords = listOf("sonos", "homepod", "echo", "nest-audio", "nest-mini", "alexa")
-    private val consoleKeywords = listOf("playstation", "ps5", "ps4", "xbox", "nintendo", "switch", "steamdeck")
-    private val nasKeywords = listOf("synology", "diskstation", "qnap", "truenas", "freenas", "proxmox", "raspberrypi", "homeassistant")
-    private val meshKeywords = listOf("mesh", "eero", "deco", "orbi", "velop")
-    private val apKeywords = listOf("uap", "unifi-ap", "accesspoint", "eap")
-
     fun classifyAndEnrich(
         raw: DeviceInfo,
         prefs: DeviceUserPrefs = DeviceUserPrefs(),
         networkContext: NetworkContextInfo? = null
     ): DeviceInfo {
         val ouiEntry = OuiDatabase.lookup(raw.mac)
-        val vendor = raw.vendor ?: ouiEntry?.vendor ?: raw.ssdpInfo?.manufacturer
+        val vendor = com.lanaudit.app.model.DeviceNames.maker(raw)
 
         val textCorpus = buildString {
             append(raw.hostname.orEmpty()).append(' ')
@@ -85,38 +67,23 @@ object DeviceClassifier {
         val hasWebPort = openPortNums.any { it in ServiceInspector.HTTP_PORTS || it in ServiceInspector.HTTPS_PORTS }
         val hasRtspMdns = raw.mdnsServices.any { it.contains("rtsp", ignoreCase = true) }
 
-        val brandFromKeyword = cameraKeywordBrands.firstOrNull { (kw, _) -> textCorpus.contains(kw) }?.second
-        val cameraBrandHint = ouiEntry?.cameraBrandHint ?: brandFromKeyword
-        val looksLikeGenericCamera = genericCameraKeywords.any { textCorpus.contains(it) } ||
-            hasRtspPort || hasCameraMediaPort || hasRtspMdns || raw.onvifDetected
-
+        val advertisedType = com.lanaudit.app.model.DeviceEvidence.category(raw)
+        val cameraEvidence = advertisedType == DeviceCategory.CAMERA || raw.onvifDetected ||
+            ((hasRtspPort || hasCameraMediaPort || hasRtspMdns) && ouiEntry?.cameraBrandHint != null)
+        val brandFromKeyword = if (cameraEvidence) cameraKeywordBrands.firstOrNull { (kw, _) ->
+            Regex("(?i)(?:^|[^a-z0-9])" + Regex.escape(kw) + "(?:[^a-z0-9]|$)").containsMatchIn(textCorpus)
+        }?.second else null
         val inferredCategory = when {
             raw.isGateway -> DeviceCategory.ROUTER
-            cameraBrandHint != null -> DeviceCategory.CAMERA
-            looksLikeGenericCamera -> DeviceCategory.CAMERA
-            ouiEntry?.categoryHint == DeviceCategory.CAMERA -> DeviceCategory.CAMERA
-            meshKeywords.any { textCorpus.contains(it) } || ouiEntry?.categoryHint == DeviceCategory.MESH_NODE ->
-                DeviceCategory.MESH_NODE
-            apKeywords.any { textCorpus.contains(it) } || ouiEntry?.categoryHint == DeviceCategory.ACCESS_POINT ->
-                DeviceCategory.ACCESS_POINT
-            printerKeywords.any { textCorpus.contains(it) } || ouiEntry?.categoryHint == DeviceCategory.PRINTER ->
-                DeviceCategory.PRINTER
-            nasKeywords.any { textCorpus.contains(it) } || ouiEntry?.categoryHint == DeviceCategory.NAS_OR_SERVER ->
-                DeviceCategory.NAS_OR_SERVER
-            consoleKeywords.any { textCorpus.contains(it) } || ouiEntry?.categoryHint == DeviceCategory.GAMES_CONSOLE ->
-                DeviceCategory.GAMES_CONSOLE
-            speakerKeywords.any { textCorpus.contains(it) } || ouiEntry?.categoryHint == DeviceCategory.SMART_SPEAKER ->
-                DeviceCategory.SMART_SPEAKER
-            tvKeywords.any { textCorpus.contains(it) } || ouiEntry?.categoryHint == DeviceCategory.SMART_TV ->
-                DeviceCategory.SMART_TV
-            textCorpus.contains("ipad") || textCorpus.contains("tablet") -> DeviceCategory.TABLET
-            textCorpus.contains("macbook") || textCorpus.contains("laptop") -> DeviceCategory.LAPTOP
-            routerKeywords.any { textCorpus.contains(it) } && ouiEntry?.categoryHint == DeviceCategory.ROUTER ->
-                DeviceCategory.ROUTER
-            ouiEntry != null && ouiEntry.categoryHint != DeviceCategory.UNKNOWN -> ouiEntry.categoryHint
             raw.isLocalDevice -> DeviceCategory.SMARTPHONE
+            com.lanaudit.app.model.DeviceNames.isExtender(raw) -> DeviceCategory.ACCESS_POINT
+            raw.onvifDetected -> DeviceCategory.CAMERA
+            advertisedType != null -> advertisedType
+            cameraEvidence -> DeviceCategory.CAMERA
             else -> DeviceCategory.UNKNOWN
         }
+        val cameraBrandHint = if (inferredCategory == DeviceCategory.CAMERA)
+            ouiEntry?.cameraBrandHint ?: brandFromKeyword else null
 
         val finalCategory = prefs.categoryOverride ?: inferredCategory
         val categoryManual = prefs.categoryOverride != null

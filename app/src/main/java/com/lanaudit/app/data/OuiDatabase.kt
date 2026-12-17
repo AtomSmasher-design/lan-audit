@@ -18,7 +18,7 @@ data class OuiDatabaseMetadata(
 )
 
 /**
- * Curated offline IEEE MA-L (OUI) prefix lookup table.
+ * Offline IEEE registry with curated hints for some device categories.
  * All matching takes place strictly locally on-device; MAC addresses are never transmitted
  * to any external API. OUI indicates the network interface manufacturer and does not
  * guarantee an exact end-product model.
@@ -126,7 +126,7 @@ object OuiDatabase {
         add("Nokia", DeviceCategory.ROUTER, null, "28:C0:DA", "84:26:2B", "B0:AC:D2")
         add("Cisco / Meraki", DeviceCategory.ROUTER, null, "00:18:0A", "0C:8D:DB", "34:56:FE", "88:15:44", "E0:CB:BC")
         add("GL.iNet", DeviceCategory.ROUTER, null, "94:83:C4")
-        add("Huawei", DeviceCategory.ROUTER, null, "00:E0:FC", "48:46:FB", "70:72:3C", "CC:A2:23")
+        add("Huawei", DeviceCategory.UNKNOWN, null, "00:E0:FC", "48:46:FB", "70:72:3C", "CC:A2:23")
         add("ZTE", DeviceCategory.ROUTER, null, "54:22:F8", "74:A7:8E", "DC:02:8E")
         add("ZyXEL", DeviceCategory.ROUTER, null, "00:13:49", "00:19:CB", "50:67:F0", "B0:B2:DC", "CC:5D:4E")
         add("DrayTek", DeviceCategory.ROUTER, null, "00:50:7F", "00:1D:AA", "14:49:BC")
@@ -220,27 +220,51 @@ object OuiDatabase {
         add("ASRock / Gigabyte / MSI", DeviceCategory.DESKTOP, null, "70:85:C2", "B4:2E:99", "D8:CB:8A", "4C:CC:6A")
     }
 
+    // One immutable registry per process. All keys are IEEE assignments, never client records.
+    private val registry by lazy {
+        val result = HashMap<String, String>(80000)
+        OuiDatabase::class.java.getResourceAsStream("/lan-vendors.tsv")?.bufferedReader()?.useLines { lines ->
+            for (line in lines) {
+                val pos = line.indexOf('\t')
+                if (pos > 0) result[line.substring(0, pos)] = line.substring(pos + 1)
+            }
+        }
+        result
+    }
+
     val metadata: OuiDatabaseMetadata by lazy {
         OuiDatabaseMetadata(
-            source = "IEEE Standards Association MA-L (OUI) Public Registry — Curated Offline Subset",
-            licence = "Public factual registry identifiers (IEEE MA-L); bundled offline with no third-party SDK",
-            version = "2.0.0-offline",
+            source = "IEEE Registration Authority MA-L, MA-M, MA-S and IAB",
+            licence = "Public assignment facts from the IEEE Registration Authority",
+            version = "4.9.6-offline",
             date = "2026-12",
-            attribution = "Manufacturer prefixes derived from public IEEE Registration Authority OUI assignments. All lookups occur locally; OUI identifies the network adapter vendor rather than a confirmed device model.",
-            entryCount = entries.size
+            attribution = "IEEE Registration Authority public assignments. Identifies the adapter registrant, which may differ from the product brand.",
+            entryCount = registry.size
         )
     }
 
     fun lookup(mac: String?): OuiEntry? {
-        if (mac.isNullOrBlank()) return null
-        val prefix = normalizePrefix(mac)
-        if (prefix.length < 8) return null
-        val exact = entries[prefix]
-        if (exact != null) return exact
-        if (isLocallyAdministered(mac)) {
-            return OuiEntry("Private / Randomised MAC", DeviceCategory.PHONE_OR_TABLET)
+        val normal = normalizeMac(mac ?: return null) ?: return null
+        if (isLocallyAdministered(normal)) return OuiEntry("Private / Randomised MAC")
+        val hex = normal.replace(":", "")
+        if ((hex.take(2).toInt(16) and 1) != 0 || hex == "000000000000") return null
+        val hint = entries[normal.take(8)]
+        val owner = registry[hex.take(9)] ?: registry[hex.take(7)] ?: registry[hex.take(6)]
+            ?: return if (registry.isEmpty()) hint else null
+        val name = owner.lowercase()
+        return when {
+            name.startsWith("tp-link") || name.startsWith("tplink") -> OuiEntry("TP-Link")
+            name.startsWith("huawei ") -> OuiEntry("Huawei")
+            name.startsWith("wyze labs") -> OuiEntry("Wyze Labs", DeviceCategory.CAMERA, "Wyze")
+            name == "ring llc" || name.startsWith("ring of security") -> OuiEntry("Ring (Amazon)", DeviceCategory.CAMERA, "Ring")
+            name.startsWith("amazon ") || name.startsWith("amazon.") -> OuiEntry("Amazon")
+            name.startsWith("apple,") || name.startsWith("apple ") -> OuiEntry("Apple")
+            name.startsWith("samsung electronics") -> OuiEntry("Samsung")
+            name.startsWith("xiaomi ") -> OuiEntry("Xiaomi")
+            name.startsWith("intel ") -> OuiEntry("Intel")
+            hint != null && hint.cameraBrandHint != null && name.contains(hint.cameraBrandHint.lowercase()) -> hint
+            else -> OuiEntry(owner)
         }
-        return null
     }
 
     fun isLocallyAdministered(mac: String): Boolean {

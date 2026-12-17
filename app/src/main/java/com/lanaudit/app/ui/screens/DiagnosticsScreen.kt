@@ -82,6 +82,8 @@ import java.util.Locale
 
 @Composable
 fun DiagnosticsScreen(
+    hasLocationPermission: Boolean,
+    onRequestLocationPermission: () -> Unit,
     uiState: LanAuditUiState,
     onStartLiveWifi: () -> Unit,
     onStopLiveWifi: () -> Unit,
@@ -98,9 +100,9 @@ fun DiagnosticsScreen(
     onOpenWifiHeatmap: () -> Unit,
     onOpenVpnCentre: () -> Unit,
     onOpenHelpArticle: (String) -> Unit,
+    modifier: Modifier = Modifier,
     onSaveIncidentFromFault: (String) -> Unit = {},
     onOpenIncidentRecorder: () -> Unit = {},
-    modifier: Modifier = Modifier,
     initialSubTab: Int = 0
 ) {
     var selectedSubTab by remember(initialSubTab) { mutableIntStateOf(initialSubTab) }
@@ -141,6 +143,8 @@ fun DiagnosticsScreen(
                 onOpenIncidentRecorder = onOpenIncidentRecorder
             )
             1 -> WifiDiagnosticsTab(
+                hasLocationPermission = hasLocationPermission,
+                onRequestLocationPermission = onRequestLocationPermission,
                 uiState = uiState,
                 onStartTimedWifiSession = onStartTimedWifiSession,
                 onStopTimedWifiSession = onStopTimedWifiSession,
@@ -377,6 +381,8 @@ private fun FaultFinderTab(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun WifiDiagnosticsTab(
+    hasLocationPermission: Boolean,
+    onRequestLocationPermission: () -> Unit,
     uiState: LanAuditUiState,
     onStartTimedWifiSession: (Int) -> Unit,
     onStopTimedWifiSession: () -> Unit,
@@ -407,6 +413,9 @@ private fun WifiDiagnosticsTab(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        item(key = "nearby_wifi") {
+            NearbyWifiCard(hasLocationPermission, uiState.network.wifiBssid, onRequestLocationPermission)
+        }
         // Wi-Fi Performance Lab Card
         item(key = "wifi_live") {
             Card(

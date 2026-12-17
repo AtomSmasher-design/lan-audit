@@ -4,6 +4,8 @@ import android.content.Context
 import com.lanaudit.app.data.ImportedClientRecord
 import com.lanaudit.app.data.OuiDatabase
 import com.lanaudit.app.model.DeviceInfo
+import com.lanaudit.app.model.InventoryNames
+import com.lanaudit.app.model.IdentityMemory
 import com.lanaudit.app.model.DeviceUserPrefs
 import com.lanaudit.app.model.NetworkContextInfo
 import com.lanaudit.app.model.PersistedAuditStore
@@ -120,14 +122,17 @@ class NetworkScannerEngine(
                 discoveredCount = sourcesByIp.size
             )
         )
-        val arpMap = ArpTableReader.readEntries(shizukuBridge)
+        val arpMap = ArpTableReader.readEntries(shizukuBridge, network.gatewayIp)
         arpMap.forEach { (ip, entry) -> addSource(ip, entry.source) }
 
-        val importedByIp = existingImported
-            .filter { "Imported" in it.discoverySources }
-            .associateBy { it.ip }
-        importedByIp.keys.forEach { addSource(it, "Imported") }
-
+        val gatewayMac = network.gatewayIp?.let { arpMap[it]?.mac }
+        val scope = IdentityMemory.scope(gatewayMac, network.wifiSsid, network.subnetCidr)
+        val remembered = IdentityMemory.names(scope, store.scanHistory)
+        val knownNames = if (scope != null) InventoryNames.importedNames(
+            existingImported.filter { it.identityScope == scope }
+        ) else emptyMap()
+        val duplicateMacs = arpMap.values.mapNotNull { IdentityMemory.mac(it.mac) }
+            .groupingBy { it }.eachCount().filterValues { it > 1 }.keys
         val discoveredIps = sourcesByIp.keys.toList()
         val now = System.currentTimeMillis()
 
@@ -156,15 +161,17 @@ class NetworkScannerEngine(
                         val isGateway = ip == network.gatewayIp
                         val isLocal = ip == localIp
                         val arp = arpMap[ip]
-                        val imported = importedByIp[ip]
-                        val mac = arp?.mac ?: imported?.mac
+                        val mac = arp?.mac
+                        val deviceScope = scope.takeUnless { IdentityMemory.mac(mac)?.let { it in duplicateMacs } == true }
+                        val savedName = IdentityMemory.mac(mac)?.takeIf { deviceScope != null }?.let { knownNames[it] }
+                        if (savedName != null) addSource(ip, "Imported")
                         val mdns = mdnsMap[ip]
                         val ssdp = ssdpMap[ip]
 
                         val rdns = runCatching {
                             val addr = InetAddress.getByName(ip)
                             addr.canonicalHostName?.takeIf { it.isNotBlank() && it != ip }
-                        }.getOrNull() ?: imported?.hostname
+                        }.getOrNull()?.let(InventoryNames::clean) ?: savedName
 
                         val netbios = if (!isLocal) NetBiosDiscovery.queryName(ip) else null
                         if (!netbios.isNullOrBlank()) addSource(ip, "NetBIOS")
@@ -204,10 +211,11 @@ class NetworkScannerEngine(
                         }
 
                         val stableId = DeviceClassifier.stableDeviceKey(ip, mac)
-                        val prefs = lookupPrefs(store, stableId, mac, ip)
+
 
                         val rawDevice = DeviceInfo(
                             id = stableId,
+                            identityScope = deviceScope,
                             ip = ip,
                             mac = mac,
                             vendor = ouiHint?.vendor ?: ssdp?.manufacturer,
@@ -228,8 +236,8 @@ class NetworkScannerEngine(
                         )
 
                         val classified = DeviceClassifier.classifyAndEnrich(
-                            raw = rawDevice,
-                            prefs = prefs,
+                            raw = rawDevice.copy(rememberedName = IdentityMemory.recall(rawDevice, remembered)),
+                            prefs = lookupPrefs(store, rawDevice),
                             networkContext = network
                         )
 
@@ -253,7 +261,7 @@ class NetworkScannerEngine(
         // Verify the network did not switch mid-scan
         val postScanNet = networkInfoProvider.getCurrentNetworkInfo()
         val networkChanged = postScanNet.subnetCidr != network.subnetCidr ||
-            postScanNet.gatewayIp != network.gatewayIp
+            postScanNet.gatewayIp != network.gatewayIp || postScanNet.wifiSsid != network.wifiSsid
 
         val sorted = DeviceClassifier.sortDevices(devices)
         onProgress(ScanProgress(false, deepScan, "Audit complete", 1f, sorted.size))
@@ -285,7 +293,7 @@ class NetworkScannerEngine(
             onvifDetected = onvif || device.onvifDetected,
             lastSeenEpochMs = System.currentTimeMillis()
         )
-        val prefs = lookupPrefs(store, updated.id, updated.mac, updated.ip)
+        val prefs = lookupPrefs(store, updated)
         DeviceClassifier.classifyAndEnrich(updated, prefs, network)
     }
 
@@ -297,7 +305,7 @@ class NetworkScannerEngine(
     ): DeviceInfo = withContext(Dispatchers.IO) {
         val result = ServiceInspector.probeRtspReachability(device.ip, port)
         val updated = device.copy(rtspProbe = result)
-        val prefs = lookupPrefs(store, updated.id, updated.mac, updated.ip)
+        val prefs = lookupPrefs(store, updated)
         DeviceClassifier.classifyAndEnrich(updated, prefs, network)
     }
 
@@ -307,16 +315,19 @@ class NetworkScannerEngine(
         network: NetworkContextInfo,
         store: PersistedAuditStore
     ): List<DeviceInfo> {
+        val scope = IdentityMemory.scope(existingDevices.singleOrNull { it.isGateway }?.mac, network.wifiSsid, network.subnetCidr)
         val byIp = existingDevices.associateBy { it.ip }.toMutableMap()
         val now = System.currentTimeMillis()
 
         for (rec in importedRecords) {
             val current = byIp[rec.ip]
+            if (current?.mac != null && rec.mac != null &&
+                InventoryNames.key(current.mac) != InventoryNames.key(rec.mac)) continue
             val mergedMac = current?.mac ?: rec.mac
-            val mergedHost = current?.hostname ?: rec.hostname
+            val mergedHost = InventoryNames.clean(rec.hostname) ?: InventoryNames.clean(current?.hostname)
             val sources = ((current?.discoverySources ?: emptyList()) + "Imported").distinct().sorted()
             val stableId = DeviceClassifier.stableDeviceKey(rec.ip, mergedMac)
-            val prefs = lookupPrefs(store, stableId, mergedMac, rec.ip)
+
 
             val raw = (current ?: DeviceInfo(
                 id = stableId,
@@ -328,12 +339,14 @@ class NetworkScannerEngine(
             )).copy(
                 id = stableId,
                 mac = mergedMac,
+                identityScope = current?.identityScope ?: scope,
+                rememberedName = null,
                 hostname = mergedHost,
                 discoverySources = sources,
                 lastSeenEpochMs = now
             )
 
-            byIp[rec.ip] = DeviceClassifier.classifyAndEnrich(raw, prefs, network)
+            byIp[rec.ip] = DeviceClassifier.classifyAndEnrich(raw, lookupPrefs(store, raw), network)
         }
 
         return DeviceClassifier.sortDevices(byIp.values.toList())
@@ -348,15 +361,6 @@ class NetworkScannerEngine(
         return false
     }
 
-    private fun lookupPrefs(
-        store: PersistedAuditStore,
-        id: String,
-        mac: String?,
-        ip: String
-    ): DeviceUserPrefs {
-        return (mac?.uppercase()?.let { store.devicePrefs[it] })
-            ?: store.devicePrefs[id]
-            ?: store.devicePrefs[ip]
-            ?: DeviceUserPrefs()
-    }
+    private fun lookupPrefs(store: PersistedAuditStore, device: DeviceInfo): DeviceUserPrefs =
+        store.devicePrefs[IdentityMemory.key(device)] ?: DeviceUserPrefs()
 }

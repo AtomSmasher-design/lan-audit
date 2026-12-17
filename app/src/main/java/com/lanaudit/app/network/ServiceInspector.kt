@@ -186,11 +186,12 @@ object ServiceInspector {
             ssl.soTimeout = 1000
             ssl.use { s ->
                 s.startHandshake()
-                val (server, title) = sendReadOnlyGet(s, ip)
+                val (server, title, brand) = sendReadOnlyGet(s, ip)
                 PortFinding(
                     port = port,
                     serviceName = serviceName,
                     banner = server,
+                    pageBrand = brand,
                     httpTitle = title,
                     isEncrypted = true,
                     tlsVerified = true,
@@ -222,6 +223,7 @@ object ServiceInspector {
     private fun readHttpOverPlainSocket(ip: String, port: Int, serviceName: String): PortFinding {
         var serverHeader: String? = null
         var title: String? = null
+        var pageBrand: String? = null
         runCatching {
             Socket().use { s ->
                 s.connect(InetSocketAddress(ip, port), 700)
@@ -229,20 +231,23 @@ object ServiceInspector {
                 val pair = sendReadOnlyGet(s, ip)
                 serverHeader = pair.first
                 title = pair.second
+                pageBrand = pair.third
             }
         }
         return PortFinding(
             port = port,
             serviceName = serviceName,
             banner = serverHeader,
+            pageBrand = pageBrand,
             httpTitle = title,
             isEncrypted = false
         )
     }
 
-    private fun sendReadOnlyGet(socket: Socket, ip: String): Pair<String?, String?> {
+    private fun sendReadOnlyGet(socket: Socket, ip: String): Triple<String?, String?, String?> {
         var serverHeader: String? = null
         var title: String? = null
+        var pageBrand: String? = null
         val request = "GET / HTTP/1.0\r\nHost: $ip\r\nUser-Agent: LanAudit/2.0\r\nConnection: close\r\n\r\n"
         socket.getOutputStream().write(request.toByteArray(Charsets.US_ASCII))
         socket.getOutputStream().flush()
@@ -266,13 +271,14 @@ object ServiceInspector {
                 }
             }
             val body = if (headerEnd < response.length) response.substring(headerEnd) else ""
+            pageBrand = com.lanaudit.app.model.InventoryNames.pageLabel(body)
             title = titleRegex.find(body)?.groupValues?.getOrNull(1)
                 ?.replace(Regex("\\s+"), " ")
                 ?.trim()
                 ?.take(100)
                 ?.takeIf { it.isNotEmpty() }
         }
-        return serverHeader to title
+        return Triple(serverHeader, title, pageBrand)
     }
 
     suspend fun probeRtspReachability(ip: String, port: Int = 554): RtspProbeResult =

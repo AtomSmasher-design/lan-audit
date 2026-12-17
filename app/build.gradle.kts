@@ -26,8 +26,8 @@ android {
         applicationId = "com.lanaudit.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 10
-        versionName = "4.9.4"
+        versionCode = 16
+        versionName = "4.9.10"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

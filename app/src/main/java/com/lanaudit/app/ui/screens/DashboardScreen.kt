@@ -100,13 +100,14 @@ fun DashboardScreen(
     onDeviceClick: (DeviceInfo) -> Unit,
     onToggleFavorite: (DeviceInfo) -> Unit,
     onOpenRouterAdmin: (String) -> Unit,
+    onTestMac: () -> Unit,
     onInstallShizuku: () -> Unit,
     onOpenShizuku: () -> Unit,
     onRequestShizukuPermission: () -> Unit,
     onRefreshEnvironment: () -> Unit,
     onOpenImportDialog: () -> Unit,
-    onBriefingDestination: (BriefingDestination) -> Unit = {},
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onBriefingDestination: (BriefingDestination) -> Unit = {}
 ) {
     var showSaveBaselineDialog by remember { mutableStateOf(false) }
     val dateFmt = remember { SimpleDateFormat("dd MMM, HH:mm", Locale.UK) }
@@ -414,7 +415,7 @@ fun DashboardScreen(
                     ) {
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             StatusPill("${uiState.trustedCount} Trusted", AuditColors.Emerald, AuditColors.EmeraldMuted)
-                            StatusPill("${uiState.unknownCount} Unknown", AuditColors.TextSecondary, AuditColors.SurfaceElevated)
+                            StatusPill("${uiState.unknownCount} Unreviewed", AuditColors.TextSecondary, AuditColors.SurfaceElevated)
                             StatusPill("${uiState.cameraCount} Cameras", AuditColors.Purple, AuditColors.PurpleMuted)
                             if (uiState.reviewCount > 0) StatusPill("${uiState.reviewCount} Review", AuditColors.Amber, AuditColors.AmberMuted)
                         }
@@ -435,6 +436,7 @@ fun DashboardScreen(
                 DashboardCardId.SHIZUKU_HELPER -> item(key = "card_shizuku") {
                     ShizukuCard(
                         state = uiState.shizukuState,
+                        lookup = uiState.macLookup, onTestMac = onTestMac,
                         onInstallShizuku = onInstallShizuku,
                         onOpenShizuku = onOpenShizuku,
                         onRequestPermission = onRequestShizukuPermission,
@@ -584,7 +586,7 @@ private fun NetworkControlCard(
                     Spacer(Modifier.width(10.dp))
                     Column {
                         Text(
-                            text = net.wifiSsid ?: uiState.activeProfile?.name ?: if (net.isWifiConnected) "Local Wi-Fi / LAN" else "Offline / ${net.transportLabel}",
+                            text = net.wifiSsid ?: if (net.isWifiConnected) "Local Wi-Fi / LAN" else "Offline / ${net.transportLabel}",
                             style = MaterialTheme.typography.titleMedium,
                             color = AuditColors.TextPrimary
                         )
@@ -599,15 +601,19 @@ private fun NetworkControlCard(
                         )
                     }
                 }
-                if (!hasLocationPermission && net.wifiSsid == null && net.isWifiConnected) {
+            }
+            if (net.wifiSsid == null && net.isWifiConnected && net.transportLabel != "Ethernet") {
+                if (!hasLocationPermission) {
+                    Text("Android hides the Wi-Fi name without precise location permission. Access is optional.",
+                        style = MaterialTheme.typography.bodySmall, color = AuditColors.TextSecondary)
                     TextButton(onClick = onRequestLocationPermission) {
-                        Icon(Icons.Rounded.MyLocation, contentDescription = null, modifier = Modifier.size(14.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("SSID", style = MaterialTheme.typography.labelMedium)
+                        Text("Show Wi-Fi name", color = AuditColors.Cyan)
                     }
+                } else {
+                    Text("Wi-Fi name unavailable. Check Location is on and reconnect to Wi-Fi.",
+                        style = MaterialTheme.typography.bodySmall, color = AuditColors.TextSecondary)
                 }
             }
-
             Spacer(Modifier.height(8.dp))
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 net.gatewayIp?.let { StatusPill("GW: $it", AuditColors.Cyan, AuditColors.CyanMuted) }

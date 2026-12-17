@@ -541,6 +541,7 @@ fun LanAuditNavApp(
                 onDeviceClick = { viewModel.openDeviceDetail(it.id) },
                 onToggleFavorite = { viewModel.toggleFavorite(it) },
                 onOpenRouterAdmin = onOpenUrl,
+                onTestMac = viewModel::testShizukuLookup,
                 onInstallShizuku = onInstallShizuku,
                 onOpenShizuku = onOpenShizuku,
                 onRequestShizukuPermission = { viewModel.requestShizukuPermission() },
@@ -561,6 +562,8 @@ fun LanAuditNavApp(
                 modifier = Modifier.padding(innerPadding)
             )
             2 -> DiagnosticsScreen(
+                hasLocationPermission = hasLocationPermission,
+                onRequestLocationPermission = onRequestLocationPermission,
                 uiState = uiState,
                 onStartLiveWifi = { viewModel.startLiveWifiSampling() },
                 onStopLiveWifi = { viewModel.stopLiveWifiSampling() },

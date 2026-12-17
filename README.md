@@ -1,10 +1,23 @@
-# LAN Audit for Android
+# LAN Audit for Android · 4.9.10 Beta 1
 
-**4.9.4 Beta 1** · Android 8.0 or newer · Free for personal use
+**Offline-first Wi-Fi and home network diagnostics** · Android 8.0 or newer · Free for personal use
 
 Find out which devices appeared on your home network, compare Wi-Fi coverage between rooms and keep a record of connection problems. Start with a local audit, review the devices you recognise and save a baseline to compare with your next audit.
 
-[Download the signed beta](https://github.com/AtomSmasher-design/lan-audit/raw/e2092b28093a0628c5ef2b4993b4b7f19f1dddb3/LAN-Audit-4.9.4-beta1.apk) · [Verify the download](https://github.com/AtomSmasher-design/lan-audit/tree/e2092b28093a0628c5ef2b4993b4b7f19f1dddb3) · [Report a bug](https://github.com/AtomSmasher-design/lan-audit/issues/new/choose) · [Personal-use licence](LICENSE)
+[Download the signed beta](https://github.com/AtomSmasher-design/lan-audit/raw/0165e4310a834f511d3581bf5654d81efba40ebc/LAN-Audit-4.9.10-beta1.apk) · [Verify the download](https://github.com/AtomSmasher-design/lan-audit/tree/0165e4310a834f511d3581bf5654d81efba40ebc) · [Report a bug](https://github.com/AtomSmasher-design/lan-audit/issues/new/choose) · [Personal-use licence](LICENSE)
+
+## What changed in 4.9.10
+
+- See clearer device names and offline adapter vendor matches. A private address can still leave a device unidentified.
+- Open **Diagnostics → Wi-Fi Lab** to see nearby networks and use Android’s connection controls. Nearby Wi-Fi names are separate from devices observed on your LAN.
+- Test optional Shizuku MAC access before running an audit.
+- **Not seen in this audit** shows when a device was last seen. **Identity unconfirmed** flags an uncertain match when an IP address reappears without a MAC address.
+
+### Signed APK verification
+
+SHA-256 · `cf6fa0b61e1a28acac5fde7b1b42640707b75a296f956788358859298d893696`
+
+Signing certificate SHA-256 · `8a96ad41a102c4187ca34b9352fe05eb170d113c2909f1407b898e94b03701d1`
 
 ## First run
 

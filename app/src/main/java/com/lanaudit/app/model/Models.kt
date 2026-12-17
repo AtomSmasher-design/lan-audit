@@ -118,7 +118,8 @@ data class PortFinding(
     val httpTitle: String? = null,
     val isEncrypted: Boolean = false,
     val tlsVerified: Boolean? = null,
-    val tlsCertificateNote: String? = null
+    val tlsCertificateNote: String? = null,
+    val pageBrand: String? = null
 )
 
 @Serializable
@@ -193,21 +194,11 @@ data class DeviceInfo(
     val firstSeenEpochMs: Long = 0L,
     val lastSeenEpochMs: Long = 0L,
     val ipHistory: List<String> = emptyList(),
-    val macHistory: List<String> = emptyList()
+    val macHistory: List<String> = emptyList(),
+    val identityScope: String? = null,
+    val rememberedName: String? = null
 ) {
-    val displayName: String
-        get() = when {
-            customLabel.isNotBlank() -> customLabel
-            !ssdpInfo?.friendlyName.isNullOrBlank() -> ssdpInfo!!.friendlyName!!
-            mdnsNames.isNotEmpty() -> mdnsNames.first()
-            !netBiosName.isNullOrBlank() -> netBiosName
-            !hostname.isNullOrBlank() && hostname != ip -> hostname
-            !cameraBrandHint.isNullOrBlank() -> "$cameraBrandHint Device"
-            !vendor.isNullOrBlank() -> vendor
-            isGateway -> "Default Gateway"
-            isLocalDevice -> "This Android Device"
-            else -> ip
-        }
+    val displayName: String get() = DeviceNames.name(this)
 
     val maxExposureSeverity: ExposureSeverity
         get() = exposureFlags.maxOfOrNull { it.severity } ?: ExposureSeverity.NONE
@@ -361,6 +352,7 @@ enum class DeviceFilter(val label: String) {
     TRUSTED("Trusted"),
     UNKNOWN("Unknown"),
     CAMERAS("Cameras"),
+    POSSIBLE_CAMERAS("Possible cameras"),
     WATCHLIST("Watchlist"),
     REVIEW("Review"),
     RETIRED("Retired")

@@ -47,6 +47,8 @@ import com.lanaudit.app.ui.theme.AuditColors
 @Composable
 fun ShizukuCard(
     state: ShizukuState,
+    lookup: com.lanaudit.app.shizuku.MacLookup,
+    onTestMac: () -> Unit,
     onInstallShizuku: () -> Unit,
     onOpenShizuku: () -> Unit,
     onRequestPermission: () -> Unit,
@@ -55,31 +57,25 @@ fun ShizukuCard(
     modifier: Modifier = Modifier
 ) {
     if (state == ShizukuState.READY) {
-        Surface(
-            modifier = modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(12.dp),
-            color = AuditColors.EmeraldMuted.copy(alpha = 0.7f),
-            border = BorderStroke(1.dp, AuditColors.Emerald.copy(alpha = 0.35f))
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                    Icon(
-                        imageVector = Icons.Rounded.CheckCircle,
-                        contentDescription = null,
-                        tint = AuditColors.Emerald,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = "Shizuku connected — MAC address & vendor lookup active",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = AuditColors.Emerald
-                    )
+        val accent = if (lookup.count > 0) AuditColors.Emerald else MaterialTheme.colorScheme.onSurface
+        Surface(modifier = modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp, accent.copy(alpha = 0.35f))) {
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(if (lookup.busy) "Checking Shizuku access (up to 30 seconds)…" else lookup.message,
+                    style = MaterialTheme.typography.bodySmall, color = accent)
+                lookup.gatewayAddress?.let { address ->
+                    var showAddress by remember(lookup) { mutableStateOf(false) }
+                    if (showAddress) {
+                        Text("Last gateway MAC: $address", style = MaterialTheme.typography.bodyMedium)
+                    }
+                    androidx.compose.material3.TextButton(onClick = { showAddress = !showAddress }) {
+                        Text(if (showAddress) "Hide gateway MAC" else "Show gateway MAC")
+                    }
                 }
+                OutlinedButton(onClick = onTestMac, enabled = !lookup.busy) { Text("Test MAC access") }
+                Text("Reads the local neighbour table only. Run a scan to update inventory.",
+                    style = MaterialTheme.typography.bodySmall)
             }
         }
         return

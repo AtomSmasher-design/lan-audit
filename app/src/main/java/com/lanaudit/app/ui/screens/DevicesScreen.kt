@@ -141,6 +141,7 @@ fun DevicesScreen(
                         DeviceFilter.TRUSTED -> uiState.trustedCount
                         DeviceFilter.UNKNOWN -> uiState.unknownCount
                         DeviceFilter.CAMERAS -> uiState.cameraCount
+                        DeviceFilter.POSSIBLE_CAMERAS -> uiState.devices.count { com.lanaudit.app.model.DeviceNames.possibleCamera(it) }
                         DeviceFilter.WATCHLIST -> uiState.watchlistCount
                         DeviceFilter.REVIEW -> uiState.reviewCount
                         DeviceFilter.RETIRED -> uiState.retiredCount
@@ -167,6 +168,9 @@ fun DevicesScreen(
         }
 
         val filtered = uiState.filteredDevices
+        val previous = remember(uiState.devices, uiState.history) {
+            com.lanaudit.app.model.InventoryNames.previous(uiState.devices, uiState.history)
+        }
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
@@ -242,6 +246,27 @@ fun DevicesScreen(
                         onClick = { onDeviceClick(device) },
                         onToggleFavorite = { onToggleFavorite(device) }
                     )
+                }
+            }
+            if (uiState.selectedFilter == DeviceFilter.ALL && uiState.searchQuery.isBlank() && uiState.devices.isNotEmpty()) {
+                item(key = "coverage") {
+                    Column(Modifier.fillMaxWidth().padding(8.dp)) {
+                        Text("What this phone can see", style = MaterialTheme.typography.titleSmall)
+                        Text("Some devices only appear in the router’s connected list. Import that list to compare names. Older entries are not proof of a current connection.", style = MaterialTheme.typography.bodySmall)
+                        TextButton(onClick = onOpenImportDialog) { Text("Import router list") }
+                        if (previous.isNotEmpty()) {
+                            Text("Not seen in this audit", style = MaterialTheme.typography.titleSmall)
+                            previous.forEach { entry ->
+                                Spacer(Modifier.height(8.dp))
+                                Text(entry.name, style = MaterialTheme.typography.bodyMedium)
+                                val time = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM,
+                                    java.text.DateFormat.SHORT).format(java.util.Date(entry.lastSeen))
+                                Text("Last seen: $time", style = MaterialTheme.typography.bodySmall, color = AuditColors.TextSecondary)
+                                if (entry.ambiguous) Text("Identity unconfirmed: the same IP was seen without a MAC.",
+                                    style = MaterialTheme.typography.bodySmall, color = AuditColors.TextSecondary)
+                            }
+                        }
+                    }
                 }
             }
             item { Spacer(Modifier.height(20.dp)) }
