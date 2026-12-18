@@ -9,6 +9,7 @@ import com.lanaudit.app.model.OutageCategory
 import com.lanaudit.app.model.OutageEvent
 import com.lanaudit.app.model.OutageOutcome
 import com.lanaudit.app.model.OutageReliabilitySummary
+import com.lanaudit.app.model.PersistedAuditStore
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -29,6 +30,8 @@ import kotlin.math.roundToInt
  *   Example: 10m observation = 8m healthy + 2m down, followed by 60m unmonitored ->
  *   `totalMonitoredMs = 10m`, `totalObservedDowntimeMs = 2m`, `totalUnknownOrUnmonitoredMs = 60m`,
  *   `reliabilityPercent = 80.0%`, `observationCoveragePercent = 14.3%`.
+ * - A session cut short by a reboot, an update or a closed app has no recorded end. It counts only up to the last
+ *   moment it was known to be working, and never up to now unless monitoring is running.
  */
 object OutageAnalyticsEngine {
 
@@ -46,7 +49,8 @@ object OutageAnalyticsEngine {
         windowStartMs: Long? = null,
         windowEndMs: Long = nowEpochMs,
         currentElapsedRealtimeMs: Long? = null,
-        currentBootId: String? = null
+        currentBootId: String? = null,
+        monitoringNow: Boolean = false
     ): OutageReliabilitySummary {
         val effectiveEnd = windowEndMs.coerceAtMost(nowEpochMs)
         val filteredEvents = events
@@ -65,8 +69,13 @@ object OutageAnalyticsEngine {
         val monthlyCount = filteredEvents.count { it.startedAtEpochMs in monthCutoff..effectiveEnd }
 
         // Convert spans using boot-monotonic duration when available (protects against wall-clock jumps)
+        val runningId = if (monitoringNow) spans.filter { it.endedAtEpochMs == null }.maxByOrNull { it.startedAtEpochMs }?.id else null
         val rawSpanIntervals = filteredSpans.mapNotNull { span ->
-            val resolvedEnd = resolveSpanEndEpoch(span, effectiveEnd, currentElapsedRealtimeMs, currentBootId)
+            val resolvedEnd = if (span.endedAtEpochMs == null && span.id != runningId) {
+                lastKnownWorkingEpoch(span, spans, events)
+            } else {
+                resolveSpanEndEpoch(span, effectiveEnd, currentElapsedRealtimeMs, currentBootId)
+            }
             val clippedStart = if (windowStartMs != null) max(span.startedAtEpochMs, windowStartMs) else span.startedAtEpochMs
             val clippedEnd = min(resolvedEnd, effectiveEnd)
             if (clippedEnd > clippedStart) clippedStart to clippedEnd else null
@@ -135,6 +144,51 @@ object OutageAnalyticsEngine {
             reliabilityPercent = reliabilityPercent
         )
     }
+
+    /** When a session without a recorded end was last known to be working. The time after that was not monitored. */
+    fun lastKnownWorkingEpoch(
+        span: MonitoringSessionSpan,
+        spans: List<MonitoringSessionSpan>,
+        events: List<OutageEvent>
+    ): Long {
+        // The phone's uptime is not affected by clock changes, so it decides whenever both readings have it.
+        fun at(wall: Long, elapsed: Long?): Long {
+            val start = span.startedElapsedRealtimeMs
+            return if (start != null && elapsed != null && elapsed >= start) span.startedAtEpochMs + (elapsed - start) else wall
+        }
+        val nextStart = spans.filter { it.startedAtEpochMs > span.startedAtEpochMs }.minOfOrNull { it.startedAtEpochMs } ?: Long.MAX_VALUE
+        val outages = events
+            .filter { it.startedAtEpochMs >= span.startedAtEpochMs && it.startedAtEpochMs < nextStart && it.bootId == span.bootId }
+            .map { ev ->
+                if (ev.lastObservedAtEpochMs != null) at(ev.lastObservedAtEpochMs, ev.lastObservedElapsedRealtimeMs)
+                else at(ev.startedAtEpochMs, ev.startedElapsedRealtimeMs)
+            }
+        val seen = span.lastObservedAtEpochMs?.let { at(it, span.lastObservedElapsedRealtimeMs) }
+        return (outages + listOfNotNull(seen, span.startedAtEpochMs)).max().coerceAtMost(nextStart)
+    }
+
+    /** True when a reboot, an update or a closed app left an outage or a monitoring session without an end. */
+    fun wasInterrupted(store: PersistedAuditStore): Boolean =
+        store.outageEvents.any { it.outcome == OutageOutcome.ONGOING } || store.monitoringSpans.any { it.endedAtEpochMs == null }
+
+    /**
+     * Ends every outage and session that was left open, at the last moment it was observed. Recovery is never claimed.
+     * Call this only while monitoring is not running.
+     */
+    fun closeInterrupted(store: PersistedAuditStore, currentBootId: String): PersistedAuditStore = store.copy(
+        outageEvents = store.outageEvents.map { open ->
+            if (open.outcome != OutageOutcome.ONGOING) open else open.copy(
+                monitoringEndedAtEpochMs = open.lastObservedAtEpochMs ?: open.startedAtEpochMs,
+                monitoringEndedElapsedRealtimeMs = open.lastObservedElapsedRealtimeMs ?: open.startedElapsedRealtimeMs,
+                outcome = if (open.bootId != null && open.bootId != currentBootId) OutageOutcome.REBOOT_INTERRUPTED
+                else OutageOutcome.PERMISSION_OR_SYSTEM_INTERRUPTED
+            )
+        },
+        monitoringSpans = store.monitoringSpans.map { span ->
+            if (span.endedAtEpochMs != null) span
+            else span.copy(endedAtEpochMs = lastKnownWorkingEpoch(span, store.monitoringSpans, store.outageEvents))
+        }
+    )
 
     private fun resolveSpanEndEpoch(
         span: MonitoringSessionSpan,

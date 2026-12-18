@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -121,10 +122,13 @@ import com.lanaudit.app.shizuku.ShizukuArpBridge
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -138,7 +142,7 @@ import java.util.Locale
 import java.util.UUID
 
 sealed class SecondaryScreen {
-    data class DeviceDetail(val deviceId: String) : SecondaryScreen()
+    data class DeviceDetail(val deviceId: String, val deviceIp: String? = null) : SecondaryScreen()
     data object RouterDashboard : SecondaryScreen()
     data object SecurityScoreDetail : SecondaryScreen()
     data object BaselineComparison : SecondaryScreen()
@@ -195,6 +199,30 @@ data class GuestWifiExportPayload(
 ) {
     fun clear() {
         password.fill('\u0000')
+    }
+}
+
+/**
+ * What an Android save or open screen was opened for. It lives in the ViewModel because turning the phone while that
+ * screen is showing recreates the activity. In memory only, as it can hold a passphrase.
+ */
+class PendingPicker {
+    var exportKind: ExportKind? = null
+    var passphrase: CharArray? = null
+    var backupOptions: SelectiveBackupOptions = SelectiveBackupOptions()
+    var guestWifi: GuestWifiExportPayload? = null
+    var onImage: ((ByteArray) -> Unit)? = null
+    var imageIsQrScan: Boolean = false
+
+    /** Forgets the request and overwrites its secrets, when that screen never opened or never returned. */
+    fun wipe() {
+        passphrase?.fill('\u0000')
+        guestWifi?.clear()
+        exportKind = null
+        passphrase = null
+        guestWifi = null
+        onImage = null
+        imageIsQrScan = false
     }
 }
 
@@ -320,17 +348,72 @@ data class LanAuditUiState(
     val networkBriefing: NetworkBriefingSummary? = null,
     val subnetIpamReport: SubnetIpamReport? = null,
     val playbooks: List<EvaluatedPlaybook> = emptyList(),
-    val travelReadiness: TravelReadinessReport? = null
+    val travelReadiness: TravelReadinessReport? = null,
+    // v4.9.14 online manufacturer search
+    val askManufacturerSearch: Boolean = false,
+    val makerRevision: Int = 0,
+    val makerCount: Int = 0,
+    // v4.9.17 past-audit isolation. Only an older audit opened from History; the newest one is the normal list.
+    val loadedHistoryEntry: ScanHistoryEntry? = null,
+    // v4.9.18: the network this device list was recorded on. Null when there is no list, or it is not known.
+    val inventoryNetwork: NetworkContextInfo? = null,
+    // v4.9.19: goes up whenever another list takes this one's place, so a late result never lands on the wrong one.
+    val listRevision: Long = 0L,
+    // v4.9.18: the saved audit this device list came from. Null when it did not come from one.
+    val inventoryAuditId: String? = null
 ) {
+    val isViewingPastAudit: Boolean get() = loadedHistoryEntry != null
+
+    /** The phone is on a network that is clearly not the one this device list came from. */
+    val isListFromAnotherNetwork: Boolean
+        get() = network.isWifiConnected && inventoryNetwork != null &&
+            com.lanaudit.app.model.IdentityMemory.clearlyDifferent(network, inventoryNetwork)
+
+    /** The normal list is showing and the phone is on its network, so live network details belong with it. */
+    val isOnListNetwork: Boolean
+        get() = !isViewingPastAudit && network.isWifiConnected && !isListFromAnotherNetwork
+
+    /** Network details that belong with the device list: live while on its network, otherwise the recorded ones. */
+    val listNetwork: NetworkContextInfo
+        get() = if (isOnListNetwork) network else inventoryNetwork ?: network
+
+    val canSaveBaseline: Boolean get() = devices.isNotEmpty() && isOnListNetwork
+
+    /** The chosen profile, unless the device list came from a different network than its baseline. */
     val activeProfile: NetworkProfile?
-        get() = networkProfiles.firstOrNull { it.id == activeProfileId }
+        get() = networkProfiles.firstOrNull { it.id == activeProfileId }?.takeUnless { profile ->
+            if (inventoryNetwork == null || isViewingPastAudit) {
+                com.lanaudit.app.model.IdentityMemory.conflicts(profile, loadedHistoryEntry ?: history.firstOrNull())
+            } else {
+                com.lanaudit.app.model.IdentityMemory.conflicts(profile, inventoryNetwork, gatewayDevice?.mac)
+            }
+        }
+
+    /**
+     * The saved network the phone is on right now, or null anywhere else. Live details are only ever compared with this
+     * one's baseline. On the list's own network the audit decides, because it may know the router's hardware address.
+     */
+    val connectedProfile: NetworkProfile?
+        get() = if (isOnListNetwork && inventoryNetwork != null) {
+            activeProfile
+        } else {
+            networkProfiles.firstOrNull { it.id == activeProfileId }?.takeIf {
+                network.isWifiConnected && !com.lanaudit.app.model.IdentityMemory.conflicts(it, network, null)
+            }
+        }
 
     val gatewayDevice: DeviceInfo?
         get() = devices.firstOrNull { it.isGateway }
 
     val selectedDevice: DeviceInfo?
-        get() = (secondaryScreen as? SecondaryScreen.DeviceDetail)?.deviceId?.let { id ->
-            devices.firstOrNull { it.id == id || it.ip == id }
+        get() = (secondaryScreen as? SecondaryScreen.DeviceDetail)?.let { detail ->
+            if (detail.deviceIp != null) {
+                devices.firstOrNull { it.id == detail.deviceId && it.ip == detail.deviceIp }
+                    ?: devices.firstOrNull { it.ip == detail.deviceIp && !isOtherMac(detail.deviceId.substringBefore('@'), it.mac) }
+            } else {
+                devices.firstOrNull { it.id == detail.deviceId }
+                    ?: devices.firstOrNull { it.ip == detail.deviceId }
+            }
         }
 
     val latestFaultReport: FaultFinderReport? get() = faultHistory.firstOrNull()
@@ -395,7 +478,16 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
     private var liveWifiJob: Job? = null
     private var timedWifiJob: Job? = null
     private var faultJob: Job? = null
+    private var surveyJob: Job? = null
+    private var onlineCheckJob: Job? = null
+    private var speedTestJob: Job? = null
+    private var selfTestJob: Job? = null
+    private var singleDeviceInspectJob: Job? = null
+    private var rtspCheckJob: Job? = null
+    private var makerEnqueueJob: Job? = null
     private var backupJob: Job? = null
+    @Volatile
+    private var deletionInProgress: Boolean = false
     @Volatile
     private var backupCancelledFlag: Boolean = false
     private var locationPermissionGranted = false
@@ -404,14 +496,24 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
 
     // Transient export helpers (never persisted)
     var pendingAnalyticsExport: AnalyticsExportRequest? = null
+    val pendingPicker = PendingPicker()
+
+    // A cached store can resume synchronously during construction.
+    private val makerQueue = com.lanaudit.app.network.MakerSearchQueue()
+    private val nearbyMacs = LinkedHashSet<String>()
+    private var makerJob: Job? = null
 
     init {
         viewModelScope.launch {
             persistedStore = repository.loadStore()
+            // Personal edition: its owner asked for every MAC to be searched automatically. The public edition asks first.
+            if (!com.lanaudit.app.BuildConfig.IS_PUBLIC_EDITION && persistedStore.privacySettings.manufacturerSearch == null) {
+                val res = repository.updatePrivacySettings { it.copy(manufacturerSearch = true, masterBlockAllExternalChecks = false) }
+                if (res is PersistenceResult.Success) persistedStore = res.data
+            }
+            persistedStore = closeInterruptedMonitoring(persistedStore)
             val net = networkInfoProvider.getCurrentNetworkInfo()
             val wifi = wifiDiagnosticsProvider.captureLiveMetrics()
-            val lastDevices = persistedStore.scanHistory.firstOrNull()?.devices.orEmpty()
-            val lastTs = persistedStore.scanHistory.firstOrNull()?.timestampEpochMs
 
             val initialLock = AppLockStateMachine.syncSetting(
                 current = _uiState.value.appLockState,
@@ -434,8 +536,7 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
                 store = persistedStore,
                 net = net,
                 wifi = wifi,
-                devicesOverride = lastDevices,
-                lastAuditTs = lastTs
+                showLatestAudit = true
             )
 
             // F1 FIX: Subscribe to the single repository's committed state stream so commits
@@ -448,7 +549,26 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
             }
         }
         viewModelScope.launch {
+            // Every MAC in the inventory is searched, whichever way it got there (audit, router list or restore).
+            // When the search turns on (whether via prompt or Settings), queued nearby Wi-Fi MACs are searched too.
+            uiState.map { state ->
+                Triple(state.initialStoreLoaded, state.privacySettings.manufacturerSearchActive, state.devices.mapNotNull { it.mac })
+            }.distinctUntilChanged().collect { (loaded, active, macs) ->
+                if (loaded && !deletionInProgress) {
+                    if (active && nearbyMacs.isNotEmpty()) {
+                        triggerSearchForDevicesAndNearby()
+                    } else {
+                        searchManufacturers(macs, missingOnly = false)
+                    }
+                }
+            }
+        }
+        viewModelScope.launch {
             shizukuBridge.lookup.collect { result -> _uiState.update { it.copy(macLookup = result) } }
+        }
+        viewModelScope.launch {
+            // On Android 12+, the Wi-Fi SSID arrives via FLAG_INCLUDE_LOCATION_INFO callback shortly after launch.
+            com.lanaudit.app.network.WifiNameMonitor.reading.collect { if (it?.ssid != null) refreshEnvironment() }
         }
         viewModelScope.launch {
             shizukuBridge.state.collect { state ->
@@ -457,9 +577,26 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
         }
         viewModelScope.launch {
             NetworkMonitorService.isRunning.collect { running ->
-                _uiState.update { it.copy(isMonitoringRunning = running) }
+                _uiState.update { state ->
+                    val next = state.copy(isMonitoringRunning = running)
+                    // An unfinished session counts up to now only while monitoring is running.
+                    if (state.initialStoreLoaded && state.isMonitoringRunning != running) recomputeDerivedState(next) else next
+                }
             }
         }
+    }
+
+    /**
+     * Android can end monitoring without warning, and a backup can be made while it runs. Those records are closed
+     * on launch and after a restore, so nothing that is not being watched is called ongoing.
+     */
+    private suspend fun closeInterruptedMonitoring(store: PersistedAuditStore): PersistedAuditStore {
+        if (NetworkMonitorService.isRunning.value || !OutageAnalyticsEngine.wasInterrupted(store)) return store
+        val boot = NetworkMonitorService.currentBootId(getApplication())
+        val res = repository.updateStoreResult { saved ->
+            if (NetworkMonitorService.isRunning.value) saved else OutageAnalyticsEngine.closeInterrupted(saved, boot)
+        }
+        return if (res is PersistenceResult.Success) res.data else store
     }
 
     // ============================================================
@@ -516,6 +653,10 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun onActivityResumed() {
+        _uiState.update { it.copy(appLockState = AppLockStateMachine.onResumed(it.appLockState)) }
+    }
+
     fun onAuthSucceeded() {
         _uiState.update { it.copy(appLockState = AppLockStateMachine.onAuthSucceeded(it.appLockState)) }
     }
@@ -543,9 +684,14 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
             when (val res = repository.retryEncryptionAndPersistCurrent()) {
                 is PersistenceResult.Success -> {
                     persistedStore = res.data
-                    syncFromStore(persistedStore, snackbar = "Encrypted persistence restored successfully.")
+                    syncFromStore(
+                        persistedStore,
+                        showLatestAudit = _uiState.value.devices.isEmpty() && res.data.scanHistory.isNotEmpty(),
+                        snackbar = res.note ?: "Encrypted persistence restored successfully."
+                    )
                 }
                 is PersistenceResult.Failure -> {
+                    persistedStore = repository.storeFlow.value.store
                     syncFromStore(persistedStore, snackbar = res.message)
                 }
             }
@@ -558,7 +704,10 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
         devicesOverride: List<DeviceInfo>? = null,
         net: NetworkContextInfo? = null,
         wifi: WifiLiveMetrics? = null,
-        lastAuditTs: Long? = null
+        devicesNetwork: NetworkContextInfo? = null,
+        lastAuditTs: Long? = null,
+        clearLoadedHistory: Boolean = false,
+        showLatestAudit: Boolean = false
     ): Boolean {
         return when (result) {
             is PersistenceResult.Success -> {
@@ -569,7 +718,10 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
                     net = net,
                     wifi = wifi,
                     devicesOverride = devicesOverride,
+                    devicesNetwork = devicesNetwork,
                     lastAuditTs = lastAuditTs,
+                    clearLoadedHistory = clearLoadedHistory,
+                    showLatestAudit = showLatestAudit,
                     snackbar = msg
                 )
                 true
@@ -586,7 +738,19 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
 
     fun setLocationPermissionGranted(granted: Boolean) {
         locationPermissionGranted = granted
+        com.lanaudit.app.network.WifiNameMonitor.refresh(getApplication(), granted)
         refreshEnvironment()
+    }
+
+    private var connectionRefreshJob: Job? = null
+
+    /** One change sends several reports and the addresses come last, so the new details are read once it has settled. */
+    fun onConnectionChanged() {
+        connectionRefreshJob?.cancel()
+        connectionRefreshJob = viewModelScope.launch {
+            delay(600)
+            refreshEnvironment()
+        }
     }
 
     fun refreshEnvironment() {
@@ -679,7 +843,8 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
     // AUTOMATED CONNECTION FAULT FINDER (SECTION 04)
     // ============================================================
     fun runConnectionFaultFinder(includeOptionalOnline: Boolean = false) {
-        if (faultJob?.isActive == true) return
+        if (deletionInProgress || faultJob?.isActive == true) return
+        val opEpoch = repository.currentEpoch
         faultJob = viewModelScope.launch {
             _uiState.update { it.copy(isRunningFaultFinder = true) }
             try {
@@ -722,20 +887,21 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
                         wifiEnabled = wifiEnabled,
                         airplaneModeOn = airplaneMode,
                         gatewayLatency = gwLatency,
-                        baseline = _uiState.value.activeProfile?.baseline,
+                        baseline = _uiState.value.copy(network = net).connectedProfile?.baseline,
                         optionalInternetCheck = internetRes,
                         optionalDnsCheck = dnsRes
                     )
                 )
+                if (deletionInProgress || repository.currentEpoch != opEpoch) return@launch
                 _uiState.update { it.copy(isRunningFaultFinder = false) }
                 handlePersistResult(
-                    repository.addFaultFinderReport(report),
+                    repository.addFaultFinderReport(report, expectedEpoch = opEpoch),
                     successMessage = "Diagnosis complete: ${report.classification.displayLabel}",
                     net = net,
                     wifi = wifi
                 )
             } catch (_: CancellationException) {
-                _uiState.update { it.copy(isRunningFaultFinder = false, snackbarMessage = "Diagnosis cancelled.") }
+                _uiState.update { it.copy(isRunningFaultFinder = false, snackbarMessage = if (deletionInProgress) it.snackbarMessage else "Diagnosis cancelled.") }
             } catch (t: Throwable) {
                 _uiState.update { it.copy(isRunningFaultFinder = false, snackbarMessage = "Diagnosis error: ${t.message}") }
             }
@@ -751,11 +917,13 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
     // LIVE WI-FI PERFORMANCE LAB & TIMED SESSION (SECTION 06)
     // ============================================================
     fun startLiveWifiSampling() {
-        if (liveWifiJob?.isActive == true) return
+        if (deletionInProgress || liveWifiJob?.isActive == true) return
+        val opEpoch = repository.currentEpoch
         liveWifiJob = viewModelScope.launch {
             var tickCount = 0
-            while (isActive) {
+            while (isActive && !deletionInProgress && repository.currentEpoch == opEpoch) {
                 val metrics = withContext(Dispatchers.IO) { wifiDiagnosticsProvider.captureLiveMetrics() }
+                if (!isActive || deletionInProgress || repository.currentEpoch != opEpoch) break
                 val now = System.currentTimeMillis()
                 _uiState.update { state ->
                     val nextSamples = metrics.rssiDbm?.let { rssi ->
@@ -772,10 +940,10 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
                         frequencyMhz = metrics.frequencyMhz,
                         channel = metrics.channel,
                         bssid = metrics.bssid,
-                        networkProfileId = _uiState.value.activeProfileId
+                        networkProfileId = _uiState.value.activeProfile?.id
                     )
-                    repository.appendWifiSample(sample).let { res ->
-                        if (res is PersistenceResult.Success) {
+                    repository.appendWifiSample(sample, expectedEpoch = opEpoch).let { res ->
+                        if (res is PersistenceResult.Success && !deletionInProgress && repository.currentEpoch == opEpoch) {
                             persistedStore = res.data
                             _uiState.update { it.copy(wifiSamples = persistedStore.wifiSamples) }
                         }
@@ -793,15 +961,24 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun startTimedWifiDiagnosticSession(durationSeconds: Int) {
-        if (timedWifiJob?.isActive == true) return
+        if (deletionInProgress || timedWifiJob?.isActive == true) return
         val safeDuration = durationSeconds.coerceIn(15, 300)
+        val opEpoch = repository.currentEpoch
         timedWifiJob = viewModelScope.launch {
             _uiState.update { it.copy(wifiSessionActive = true, wifiSessionRemainingSec = safeDuration) }
             try {
-                for (remaining in safeDuration downTo 1) {
-                    if (!isActive) break
-                    _uiState.update { it.copy(wifiSessionRemainingSec = remaining) }
+                runClockedWifiSession(
+                    durationSeconds = safeDuration,
+                    sampleIntervalMs = 2_000L
+                ) { remainingSec ->
+                    if (!isActive || deletionInProgress || repository.currentEpoch != opEpoch) {
+                        throw CancellationException()
+                    }
+                    _uiState.update { it.copy(wifiSessionRemainingSec = remainingSec) }
                     val metrics = withContext(Dispatchers.IO) { wifiDiagnosticsProvider.captureLiveMetrics() }
+                    if (!isActive || deletionInProgress || repository.currentEpoch != opEpoch) {
+                        throw CancellationException()
+                    }
                     metrics.rssiDbm?.let { rssi ->
                         val sample = WifiSamplePoint(
                             timestampEpochMs = System.currentTimeMillis(),
@@ -810,10 +987,10 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
                             frequencyMhz = metrics.frequencyMhz,
                             channel = metrics.channel,
                             bssid = metrics.bssid,
-                            networkProfileId = _uiState.value.activeProfileId
+                            networkProfileId = _uiState.value.activeProfile?.id
                         )
-                        repository.appendWifiSample(sample).let { res ->
-                            if (res is PersistenceResult.Success) {
+                        repository.appendWifiSample(sample, expectedEpoch = opEpoch).let { res ->
+                            if (res is PersistenceResult.Success && !deletionInProgress && repository.currentEpoch == opEpoch) {
                                 persistedStore = res.data
                                 _uiState.update {
                                     it.copy(
@@ -825,11 +1002,10 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
                             }
                         }
                     }
-                    delay(2000L)
                 }
                 _uiState.update { it.copy(wifiSessionActive = false, wifiSessionRemainingSec = 0, snackbarMessage = "Wi-Fi diagnostic session finished.") }
             } catch (_: CancellationException) {
-                _uiState.update { it.copy(wifiSessionActive = false, wifiSessionRemainingSec = 0, snackbarMessage = "Wi-Fi diagnostic session stopped.") }
+                _uiState.update { it.copy(wifiSessionActive = false, wifiSessionRemainingSec = 0, snackbarMessage = if (deletionInProgress) it.snackbarMessage else "Wi-Fi diagnostic session stopped.") }
             }
         }
     }
@@ -1045,7 +1221,7 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
     // ============================================================
     fun updateBroadbandAccount(transform: (BroadbandAccount) -> BroadbandAccount) {
         viewModelScope.launch {
-            handlePersistResult(repository.updateBroadbandAccount(transform), "Broadband tracker updated.")
+            handlePersistResult(repository.updateBroadbandAccount(transform = transform), "Broadband tracker updated.")
         }
     }
 
@@ -1080,29 +1256,42 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
             showMessage(blockReason)
             return
         }
-        if (_uiState.value.isRunningSpeedTest) return
-        viewModelScope.launch {
+        if (deletionInProgress || _uiState.value.isRunningSpeedTest) return
+        val opEpoch = repository.currentEpoch
+        speedTestJob = viewModelScope.launch {
             _uiState.update { it.copy(isRunningSpeedTest = true) }
-            val res = OptionalOnlineDiagnostics.measureOptionalDownloadSpeed(
-                masterBlockAllExternalChecks = priv.masterBlockAllExternalChecks,
-                onlineDiagnosticsEnabled = priv.onlineDiagnosticsEnabled,
-                isWifiConnected = _uiState.value.network.isWifiConnected,
-                allowMeteredCellular = allowMeteredCellular
-            )
-            _uiState.update { it.copy(isRunningSpeedTest = false) }
-            if (res.isSuccess) {
-                val mbps = res.getOrThrow()
-                val connType = if (_uiState.value.network.isWifiConnected) "Wi-Fi" else "Mobile Data"
-                addBroadbandSpeedSample(
-                    downMbps = mbps,
-                    upMbps = 0.0,
-                    latencyMs = _uiState.value.latestLatency?.avgMs,
-                    note = "Optional external 2 MB probe (speed.cloudflare.com)",
-                    connectionType = connType
+            try {
+                val res = OptionalOnlineDiagnostics.measureOptionalDownloadSpeed(
+                    masterBlockAllExternalChecks = priv.masterBlockAllExternalChecks,
+                    onlineDiagnosticsEnabled = priv.onlineDiagnosticsEnabled,
+                    isWifiConnected = _uiState.value.network.isWifiConnected,
+                    allowMeteredCellular = allowMeteredCellular
                 )
-                showMessage("Recorded optional download probe: $mbps Mbps ($connType).")
-            } else {
-                showMessage(res.exceptionOrNull()?.message ?: "Optional speed probe failed.")
+                if (deletionInProgress || repository.currentEpoch != opEpoch) return@launch
+                _uiState.update { it.copy(isRunningSpeedTest = false) }
+                if (res.isSuccess) {
+                    val mbps = res.getOrThrow()
+                    val connType = if (_uiState.value.network.isWifiConnected) "Wi-Fi" else "Mobile Data"
+                    val sample = BroadbandSpeedSample(
+                        id = UUID.randomUUID().toString(),
+                        recordedAtEpochMs = System.currentTimeMillis(),
+                        downloadMbps = mbps,
+                        uploadMbps = 0.0,
+                        latencyMs = _uiState.value.latestLatency?.avgMs,
+                        sourceNote = "Optional external 2 MB probe (speed.cloudflare.com)",
+                        connectionType = connType
+                    )
+                    handlePersistResult(
+                        repository.updateBroadbandAccount(expectedEpoch = opEpoch) { acc ->
+                            acc.copy(speedSamples = (listOf(sample) + acc.speedSamples).take(200))
+                        },
+                        "Recorded optional download probe: $mbps Mbps ($connType)."
+                    )
+                } else {
+                    showMessage(res.exceptionOrNull()?.message ?: "Optional speed probe failed.")
+                }
+            } catch (_: CancellationException) {
+                _uiState.update { it.copy(isRunningSpeedTest = false) }
             }
         }
     }
@@ -1286,16 +1475,22 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun runAppSelfTest() {
-        if (_uiState.value.isRunningSelfTest) return
-        viewModelScope.launch {
+        if (deletionInProgress || _uiState.value.isRunningSelfTest) return
+        val opEpoch = repository.currentEpoch
+        selfTestJob = viewModelScope.launch {
             _uiState.update { it.copy(isRunningSelfTest = true) }
-            val report = AppSelfTestRunner.runAll(getApplication<Application>().cacheDir)
-            _uiState.update {
-                it.copy(
-                    isRunningSelfTest = false,
-                    selfTestReport = report,
-                    snackbarMessage = if (report.allPassed) "All ${report.results.size} self-tests passed." else "Self-test completed with failures — inspect details."
-                )
+            try {
+                val report = AppSelfTestRunner.runAll(getApplication<Application>().cacheDir)
+                if (deletionInProgress || repository.currentEpoch != opEpoch) return@launch
+                _uiState.update {
+                    it.copy(
+                        isRunningSelfTest = false,
+                        selfTestReport = report,
+                        snackbarMessage = if (report.allPassed) "All ${report.results.size} self-tests passed." else "Self-test completed with failures — inspect details."
+                    )
+                }
+            } catch (_: CancellationException) {
+                _uiState.update { it.copy(isRunningSelfTest = false) }
             }
         }
     }
@@ -1386,14 +1581,14 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             // C4: Stop & drain any running monitoring session before committing restore
             NetworkMonitorService.stop(getApplication())
-            val res = repository.commitBoundBackupRestore(preview, mode)
+            var res = repository.commitBoundBackupRestore(preview, mode)
+            if (res is PersistenceResult.Success) res = res.copy(data = closeInterruptedMonitoring(res.data))
             _uiState.update { it.copy(pendingBackupPreview = null) }
-            val lastDevices = (res as? PersistenceResult.Success)?.data?.scanHistory?.firstOrNull()?.devices
             val modeLabel = if (mode == RestoreMode.FULL_REPLACE) "Full restore" else "Safe merge restore"
             handlePersistResult(
                 result = res,
                 successMessage = "$modeLabel completed (${preview.profileCount} profiles, ${preview.auditCount} audits, ${preview.assetCount} assets, ${preview.attachmentsInArchiveCount} attachments).",
-                devicesOverride = lastDevices
+                showLatestAudit = true
             )
         }
     }
@@ -1410,7 +1605,8 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
     // CORE NETWORK SCANNING, BASELINES, DEVICES & ROUTER AUDIT (V1/V2/V2.0.1 PRESERVED)
     // ============================================================
     fun startScan(deepScan: Boolean = false) {
-        if (activeScanJob?.isActive == true) return
+        if (deletionInProgress || activeScanJob?.isActive == true) return
+        val scanEpoch = repository.currentEpoch
         activeScanJob = viewModelScope.launch {
             val netCheck = networkInfoProvider.getCurrentNetworkInfo()
             _uiState.update { it.copy(network = netCheck) }
@@ -1429,7 +1625,7 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
                 val result = scannerEngine.runFullScan(
                     deepScan = deepScan,
                     store = persistedStore,
-                    existingImported = _uiState.value.devices,
+                    existingImported = _uiState.value.liveDevicesForImport(),
                     onProgress = { progress ->
                         _uiState.update { it.copy(scanProgress = progress) }
                     }
@@ -1442,8 +1638,19 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
                 }
                 val gwDevice = result.devices.firstOrNull { it.isGateway }
                 val scope = gwDevice?.identityScope
-                val activeProfile = com.lanaudit.app.model.IdentityMemory.matchingProfile(
-                    scope, persistedStore.networkProfiles, persistedStore.activeProfileId)
+                // Without a gateway MAC, only fallbackProfile checks the Wi-Fi name, so it must decide.
+                val activeProfile = (if (scope != null) com.lanaudit.app.model.IdentityMemory.matchingProfile(
+                    scope = scope,
+                    profiles = persistedStore.networkProfiles,
+                    active = persistedStore.activeProfileId,
+                    gatewayIp = result.network.gatewayIp,
+                    subnetCidr = result.network.subnetCidr
+                ) else null) ?: com.lanaudit.app.model.IdentityMemory.fallbackProfile(
+                    net = result.network,
+                    gatewayMac = gwDevice?.mac,
+                    profiles = persistedStore.networkProfiles,
+                    active = persistedStore.activeProfileId
+                )
                 val currentRouterId = RouterIdentityMatcher.buildCurrentIdentity(result.network, gwDevice?.mac)
                 val routerRes = RouterIdentityMatcher.resolveForCurrentGateway(
                     activeProfile = activeProfile,
@@ -1479,7 +1686,8 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
                     networkProfileName = activeProfile?.name,
                     gatewayIp = result.network.gatewayIp,
                     gatewaySummary = gwDevice?.let {
-                        listOfNotNull(it.vendor, it.ssdpInfo?.modelName, it.ip).joinToString(" • ")
+                        val hw = com.lanaudit.app.model.InventoryNames.reportedHardware(it.ssdpInfo)
+                        listOfNotNull(hw ?: it.vendor, it.ip).distinct().joinToString(" • ")
                     },
                     isDeepScan = deepScan,
                     deviceCount = result.devices.size,
@@ -1493,21 +1701,34 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
                     dnsServers = result.network.dnsServers,
                     wifiSecurityLabel = result.network.wifiSecurityLabel,
                     vpnActive = result.network.vpnActive,
+                    privateDnsMode = result.network.privateDnsMode,
                     devices = result.devices
                 )
 
                 val previousScore = com.lanaudit.app.model.IdentityMemory.previousScore(scope, persistedStore.scanHistory)
 
-                val persistRes = repository.updateStoreResult { store ->
-                    val map = store.devicePrefs.toMutableMap()
+                val detectedSharedMacs = com.lanaudit.app.model.IdentityMemory.detectSharedMacs(
+                    result.devices.map { it.ip to it.mac }
+                )
+                val persistRes = repository.updateStoreResult(expectedEpoch = scanEpoch) { store ->
+                    val nextSharedMacs = com.lanaudit.app.model.IdentityMemory.allSharedMacs(
+                        store.sharedMacs,
+                        store.devicePrefs,
+                        detectedSharedMacs
+                    )
+                    val map = com.lanaudit.app.model.IdentityMemory.migrateSharedMacPrefs(
+                        store.devicePrefs,
+                        nextSharedMacs
+                    ).toMutableMap()
                     for (d in result.devices) {
-                        if (d.identityScope == null || com.lanaudit.app.model.IdentityMemory.mac(d.mac) == null) continue
-                        val key = com.lanaudit.app.model.IdentityMemory.key(d)
-                        val prev = map[key] ?: DeviceUserPrefs()
+                        // MAC-first persistence (MAC+IP when shared): remember any device with a valid MAC ID
+                        if (com.lanaudit.app.model.IdentityMemory.mac(d.mac) == null) continue
+                        val key = com.lanaudit.app.model.IdentityMemory.key(d, nextSharedMacs)
+                        val prev = com.lanaudit.app.model.IdentityMemory.lookupPrefs(d, map, nextSharedMacs) ?: DeviceUserPrefs()
                         map[key] = prev.copy(
                             firstSeenEpochMs = prev.firstSeenEpochMs ?: now,
                             lastSeenEpochMs = now,
-                            ipHistory = (prev.ipHistory + d.ip).distinct().takeLast(12),
+                            ipHistory = com.lanaudit.app.model.IdentityMemory.recordIp(prev.ipHistory, d.ip),
                             macHistory = (prev.macHistory + listOfNotNull(d.mac)).distinct().takeLast(12)
                         )
                     }
@@ -1556,33 +1777,54 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
                         )
                     }
                     store.copy(
-                        activeProfileId = activeProfile?.id,
+                        activeProfileId = activeProfile?.id ?: store.activeProfileId,
                         devicePrefs = map,
+                        sharedMacs = nextSharedMacs,
                         scanHistory = (listOf(historyEntry) + store.scanHistory).take(100),
                         timelineEvents = (events + store.timelineEvents).take(500),
                         notificationEvents = (notifItems + store.notificationEvents).take(400)
                     )
                 }
+                if (deletionInProgress || repository.currentEpoch != scanEpoch) return@launch
 
                 val wifiMetrics = wifiDiagnosticsProvider.captureLiveMetrics()
                 val msg = buildString {
                     append("Audit complete: ${result.devices.size} devices observed.")
-                    if (scope == null) append(" Network identity incomplete. Names are limited to this audit.")
+                    comparison?.let {
+                        append(" Since baseline: ${it.newlyObserved.size} new, ${it.notCurrentlyVisible.size} not seen, ${it.ambiguousMatches.size} to confirm.")
+                    }
+                    if (result.devices.any { !it.isLocalDevice && com.lanaudit.app.model.IdentityMemory.mac(it.mac) == null }) {
+                        append(" Enable Shizuku or import router list for MAC-based device memory.")
+                    }
+                    if (result.network.prefixLength < 24) {
+                        append(" This is a /${result.network.prefixLength} network. Only the 254 addresses nearest this phone were swept.")
+                    }
                 }
-                if (!handlePersistResult(persistRes, msg, result.devices, result.network, wifiMetrics, now)) {
+                if (!handlePersistResult(
+                        persistRes, msg, result.devices, result.network, wifiMetrics,
+                        devicesNetwork = result.network, lastAuditTs = now, clearLoadedHistory = true
+                    )
+                ) {
                     _uiState.update { state ->
                         recomputeDerivedState(
                             state.copy(
                                 network = result.network,
                                 wifiLiveMetrics = wifiMetrics,
                                 devices = result.devices,
+                                loadedHistoryEntry = null,
+                                inventoryNetwork = result.network,
+                                inventoryAuditId = null,
+                                listRevision = state.listRevision + 1,
+                                manualBaselineResolutions = emptyMap(),
                                 scanProgress = ScanProgress(isScanning = false, fraction = 1f)
                             )
                         )
                     }
                 }
+                // Always retry any leftover queued prefixes after an audit, even if the device list did not change.
+                searchManufacturers(result.devices.mapNotNull { it.mac }, missingOnly = false)
             } catch (_: CancellationException) {
-                _uiState.update { it.copy(scanProgress = ScanProgress(isScanning = false), snackbarMessage = "Audit cancelled.") }
+                _uiState.update { it.copy(scanProgress = ScanProgress(isScanning = false), snackbarMessage = if (deletionInProgress) it.snackbarMessage else "Audit cancelled.") }
             } catch (t: Throwable) {
                 _uiState.update {
                     it.copy(
@@ -1600,9 +1842,17 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun createOrSaveBaselineProfile(profileName: String, replaceProfileId: String? = null) {
+        if (_uiState.value.isViewingPastAudit) {
+            showMessage("Run a live network audit before saving a trusted baseline (a past audit is currently loaded).")
+            return
+        }
         val devices = _uiState.value.devices
         if (devices.isEmpty()) {
             showMessage("Complete a network audit before saving a trusted baseline.")
+            return
+        }
+        _uiState.value.baselineNetworkProblem()?.let { problem ->
+            showMessage(problem)
             return
         }
         viewModelScope.launch {
@@ -1669,15 +1919,36 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
     fun updateSearchQuery(query: String) = _uiState.update { it.copy(searchQuery = query) }
     fun openSecondaryScreen(screen: SecondaryScreen?) = _uiState.update { it.copy(secondaryScreen = screen) }
     fun openDeviceDetail(deviceId: String) = _uiState.update { it.copy(secondaryScreen = SecondaryScreen.DeviceDetail(deviceId)) }
+    fun openDeviceDetail(device: DeviceInfo) = _uiState.update { it.copy(secondaryScreen = SecondaryScreen.DeviceDetail(device.id, device.ip)) }
     fun closeSecondaryScreen() = _uiState.update { it.copy(secondaryScreen = null) }
     fun setShowImportDialog(show: Boolean) = _uiState.update { it.copy(showImportDialog = show) }
     fun clearSnackbar() = _uiState.update { it.copy(snackbarMessage = null) }
     fun showMessage(message: String) = _uiState.update { it.copy(snackbarMessage = message) }
 
+    private fun currentSharedMacs(): Set<String> = com.lanaudit.app.model.IdentityMemory.allSharedMacs(
+        persistedStore.sharedMacs,
+        persistedStore.devicePrefs,
+        com.lanaudit.app.model.IdentityMemory.detectSharedMacs(_uiState.value.devices.map { it.ip to it.mac })
+    )
+
+    /**
+     * Saves an edit on top of everything already known about [device]. The address is noted when none is on record, so
+     * the details stay with this device if its MAC is ever found on another one too.
+     */
+    private suspend fun saveDeviceDetails(
+        device: DeviceInfo,
+        edit: (DeviceUserPrefs) -> DeviceUserPrefs
+    ): PersistenceResult<PersistedAuditStore> {
+        val key = com.lanaudit.app.model.IdentityMemory.key(device, currentSharedMacs())
+        val isCurrent = !_uiState.value.isViewingPastAudit && com.lanaudit.app.model.IdentityMemory.mac(device.mac) != null
+        return repository.updateDevicePrefs(key, device = device) { saved ->
+            edit(saved).let { if (isCurrent && it.ipHistory.isEmpty()) it.copy(ipHistory = listOf(device.ip)) else it }
+        }
+    }
+
     fun toggleFavorite(device: DeviceInfo) {
         viewModelScope.launch {
-            val key = com.lanaudit.app.model.IdentityMemory.key(device)
-            if (handlePersistResult(repository.updateDevicePrefs(key) { it.copy(isFavorite = !device.isFavorite) })) {
+            if (handlePersistResult(saveDeviceDetails(device) { it.copy(isFavorite = !device.isFavorite) })) {
                 reapplyPrefsAndSync()
             }
         }
@@ -1685,8 +1956,8 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
 
     fun updateDeviceTrust(device: DeviceInfo, trust: TrustClassification) {
         viewModelScope.launch {
-            val key = com.lanaudit.app.model.IdentityMemory.key(device)
-            if (handlePersistResult(repository.updateDevicePrefs(key) { it.copy(trust = trust) }, "Marked as ${trust.displayLabel}.")) {
+            val key = com.lanaudit.app.model.IdentityMemory.key(device, currentSharedMacs())
+            if (handlePersistResult(saveDeviceDetails(device) { it.copy(trust = trust) }, "Marked as ${trust.displayLabel}.")) {
                 repository.appendTimelineEvent(
                     type = TimelineEventType.TRUST_CHANGED,
                     title = "Trust updated: ${device.displayName}",
@@ -1701,8 +1972,7 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
 
     fun updateDeviceCategory(device: DeviceInfo, category: DeviceCategory?) {
         viewModelScope.launch {
-            val key = com.lanaudit.app.model.IdentityMemory.key(device)
-            if (handlePersistResult(repository.updateDevicePrefs(key) { it.copy(categoryOverride = category) }, "Device category saved.")) {
+            if (handlePersistResult(saveDeviceDetails(device) { it.copy(categoryOverride = category) }, "Device category saved.")) {
                 reapplyPrefsAndSync()
             }
         }
@@ -1715,8 +1985,7 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
                 toggleRouterVerification(itemId, checked)
                 return@launch
             }
-            val key = com.lanaudit.app.model.IdentityMemory.key(device)
-            val res = repository.updateDevicePrefs(key) { prefs ->
+            val res = saveDeviceDetails(device) { prefs ->
                 val updated = prefs.checkedChecklistIds.toMutableSet()
                 if (!updated.add(itemId)) updated.remove(itemId)
                 prefs.copy(checkedChecklistIds = updated)
@@ -1729,7 +1998,7 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             val state = _uiState.value
             val profile = state.activeProfile
-            val identity = RouterIdentityMatcher.buildCurrentIdentity(state.network, state.gatewayDevice?.mac)
+            val identity = RouterIdentityMatcher.buildCurrentIdentity(state.listNetwork, state.gatewayDevice?.mac)
             if (profile == null || identity == null) {
                 showMessage("Save or select a network profile while connected to your local gateway before recording router verifications.")
                 return@launch
@@ -1752,7 +2021,7 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             val state = _uiState.value
             val profile = state.activeProfile ?: return@launch
-            val identity = RouterIdentityMatcher.buildCurrentIdentity(state.network, state.gatewayDevice?.mac) ?: return@launch
+            val identity = RouterIdentityMatcher.buildCurrentIdentity(state.listNetwork, state.gatewayDevice?.mac) ?: return@launch
             val record = state.routerResolution.record
             manualRouterConfirmationToken = "${profile.id}|${identity.gatewayIp}"
             if (record != null) {
@@ -1774,8 +2043,7 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
         userNotes: String
     ) {
         viewModelScope.launch {
-            val key = com.lanaudit.app.model.IdentityMemory.key(device)
-            val res = repository.updateDevicePrefs(key) { prefs ->
+            val res = saveDeviceDetails(device) { prefs ->
                 prefs.copy(
                     customLabel = customLabel.trim(),
                     ownerLabel = ownerLabel.trim(),
@@ -1789,7 +2057,7 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
 
     fun deleteDeviceHistory(device: DeviceInfo) {
         viewModelScope.launch {
-            val key = com.lanaudit.app.model.IdentityMemory.key(device)
+            val key = com.lanaudit.app.model.IdentityMemory.key(device, currentSharedMacs())
             if (handlePersistResult(repository.deleteDeviceHistory(key), "Saved history deleted for ${device.ip}.")) {
                 reapplyPrefsAndSync()
             }
@@ -1798,44 +2066,70 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
 
     fun deepInspectSelectedDevice() {
         val target = _uiState.value.selectedDevice ?: return
-        if (_uiState.value.isInspectingSingleDevice) return
-        viewModelScope.launch {
+        if (deletionInProgress || _uiState.value.isInspectingSingleDevice) return
+        _uiState.update { it.copy(network = networkInfoProvider.getCurrentNetworkInfo()) }
+        if (_uiState.value.isAwayFromList()) {
+            showMessage(if (_uiState.value.isViewingPastAudit) PAST_AUDIT_CHECK else AWAY_FROM_LIST)
+            return
+        }
+        val opEpoch = repository.currentEpoch
+        val listRevision = _uiState.value.listRevision
+        singleDeviceInspectJob = viewModelScope.launch {
             _uiState.update { it.copy(isInspectingSingleDevice = true) }
-            val updated = runCatching {
-                scannerEngine.deepInspectDevice(target, _uiState.value.network, persistedStore)
-            }.getOrNull()
-            if (updated != null) {
-                replaceDevice(updated)
-                _uiState.update {
-                    it.copy(
-                        isInspectingSingleDevice = false,
-                        snackbarMessage = "Deep probe complete (${updated.openPorts.size} open ports)."
-                    )
+            try {
+                val updated = runCatching {
+                    scannerEngine.deepInspectDevice(target, _uiState.value.listNetwork, persistedStore)
+                }.getOrNull()
+                if (deletionInProgress || repository.currentEpoch != opEpoch) return@launch
+                if (updated != null) {
+                    val shown = applyCheck(target, listRevision) {
+                        it.copy(openPorts = updated.openPorts, deepProbed = true, rtspProbe = updated.rtspProbe, onvifDetected = updated.onvifDetected)
+                    }
+                    _uiState.update {
+                        it.copy(
+                            isInspectingSingleDevice = false,
+                            snackbarMessage = if (shown) "Deep probe complete (${updated.openPorts.size} open ports)." else LIST_CHANGED
+                        )
+                    }
+                } else {
+                    _uiState.update { it.copy(isInspectingSingleDevice = false, snackbarMessage = "Could not inspect ${target.ip}.") }
                 }
-            } else {
-                _uiState.update { it.copy(isInspectingSingleDevice = false, snackbarMessage = "Could not inspect ${target.ip}.") }
+            } catch (_: CancellationException) {
+                _uiState.update { it.copy(isInspectingSingleDevice = false) }
             }
         }
     }
 
     fun checkRtspForSelectedDevice(port: Int) {
         val target = _uiState.value.selectedDevice ?: return
-        if (_uiState.value.isCheckingRtsp) return
-        viewModelScope.launch {
+        if (deletionInProgress || _uiState.value.isCheckingRtsp) return
+        _uiState.update { it.copy(network = networkInfoProvider.getCurrentNetworkInfo()) }
+        if (_uiState.value.isAwayFromList()) {
+            showMessage(if (_uiState.value.isViewingPastAudit) PAST_AUDIT_CHECK else AWAY_FROM_LIST)
+            return
+        }
+        val opEpoch = repository.currentEpoch
+        val listRevision = _uiState.value.listRevision
+        rtspCheckJob = viewModelScope.launch {
             _uiState.update { it.copy(isCheckingRtsp = true) }
-            val updated = runCatching {
-                scannerEngine.runRtspCheck(target, port, _uiState.value.network, persistedStore)
-            }.getOrNull()
-            if (updated != null) {
-                replaceDevice(updated)
-                _uiState.update {
-                    it.copy(
-                        isCheckingRtsp = false,
-                        snackbarMessage = updated.rtspProbe?.summary ?: "RTSP check complete."
-                    )
+            try {
+                val updated = runCatching {
+                    scannerEngine.runRtspCheck(target, port, _uiState.value.listNetwork, persistedStore)
+                }.getOrNull()
+                if (deletionInProgress || repository.currentEpoch != opEpoch) return@launch
+                if (updated != null) {
+                    val shown = applyCheck(target, listRevision) { it.copy(rtspProbe = updated.rtspProbe) }
+                    _uiState.update {
+                        it.copy(
+                            isCheckingRtsp = false,
+                            snackbarMessage = if (shown) updated.rtspProbe?.summary ?: "RTSP check complete." else LIST_CHANGED
+                        )
+                    }
+                } else {
+                    _uiState.update { it.copy(isCheckingRtsp = false, snackbarMessage = "RTSP check failed for ${target.ip}:$port") }
                 }
-            } else {
-                _uiState.update { it.copy(isCheckingRtsp = false, snackbarMessage = "RTSP check failed for ${target.ip}:$port") }
+            } catch (_: CancellationException) {
+                _uiState.update { it.copy(isCheckingRtsp = false) }
             }
         }
     }
@@ -1847,31 +2141,59 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
             return
         }
         val currentNet = networkInfoProvider.getCurrentNetworkInfo()
+        // An import always goes into the normal list, never into an older audit that happens to be open.
+        if (_uiState.value.isViewingPastAudit) syncFromStore(persistedStore, net = currentNet, showLatestAudit = true)
+        val before = _uiState.value.copy(network = currentNet)
+        val ips = parsed.map { it.ip }
+        val existing = before.liveDevicesForImport(ips)
+        val startsNewList = existing.isEmpty() && before.devices.isNotEmpty()
+        val importedNetwork = if (existing.isEmpty()) networkOfImport(currentNet, ips) else before.listNetwork
         val merged = scannerEngine.mergeImportedClients(
-            existingDevices = _uiState.value.devices,
+            existingDevices = existing,
             importedRecords = parsed,
-            network = currentNet,
+            network = importedNetwork,
             store = persistedStore
         )
+        val newlyShared = com.lanaudit.app.model.IdentityMemory.detectSharedMacs(merged.map { it.ip to it.mac })
+        if (newlyShared.any { it !in persistedStore.sharedMacs }) {
+            viewModelScope.launch {
+                repository.updateStoreResult { store ->
+                    val nextShared = com.lanaudit.app.model.IdentityMemory.allSharedMacs(store.sharedMacs, store.devicePrefs, newlyShared)
+                    store.copy(
+                        sharedMacs = nextShared,
+                        devicePrefs = com.lanaudit.app.model.IdentityMemory.migrateSharedMacPrefs(store.devicePrefs, nextShared)
+                    )
+                }.let { if (it is PersistenceResult.Success) persistedStore = it.data }
+            }
+        }
         _uiState.update { state ->
             recomputeDerivedState(
                 state.copy(
                     network = currentNet,
                     devices = merged,
+                    loadedHistoryEntry = null,
+                    inventoryNetwork = if (existing.isEmpty()) importedNetwork else state.inventoryNetwork ?: importedNetwork,
+                    inventoryAuditId = if (existing.isEmpty()) null else state.inventoryAuditId,
+                    listRevision = if (existing.isEmpty()) state.listRevision + 1 else state.listRevision,
+                    manualBaselineResolutions = if (startsNewList) emptyMap() else state.manualBaselineResolutions,
                     showImportDialog = false,
-                    snackbarMessage = "Imported ${parsed.size} client entries from router list."
+                    snackbarMessage = "Imported ${parsed.size} client entries from router list." +
+                        (if (startsNewList) " Your last audit was on a different network, so this is a new device list." else "") +
+                        importWarnings(parsed, before)
                 )
             )
         }
+        searchManufacturers(merged.mapNotNull { it.mac }, missingOnly = false)
     }
 
     fun runGatewayLatencyDiagnostic() {
-        if (latencyJob?.isActive == true) return
+        if (deletionInProgress || latencyJob?.isActive == true) return
         val gw = _uiState.value.network.gatewayIp
         if (gw.isNullOrBlank()) {
             showMessage("No active local gateway detected.")
             return
         }
+        val opEpoch = repository.currentEpoch
         latencyJob = viewModelScope.launch {
             _uiState.update { it.copy(isMeasuringLatency = true, latencyProgressText = "Probing $gw (0/8)...") }
             try {
@@ -1879,10 +2201,11 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
                     val rttStr = rtt?.let { "%.1f ms".format(it) } ?: "no response"
                     _uiState.update { it.copy(latencyProgressText = "Probe $idx/$total: $rttStr") }
                 }
-                handlePersistResult(repository.addLatencyResult(result))
+                if (deletionInProgress || repository.currentEpoch != opEpoch) return@launch
+                handlePersistResult(repository.addLatencyResult(result, expectedEpoch = opEpoch))
                 _uiState.update { it.copy(isMeasuringLatency = false, latencyProgressText = "", latestLatency = result) }
             } catch (_: CancellationException) {
-                _uiState.update { it.copy(isMeasuringLatency = false, latencyProgressText = "", snackbarMessage = "Gateway latency test cancelled.") }
+                _uiState.update { it.copy(isMeasuringLatency = false, latencyProgressText = "", snackbarMessage = if (deletionInProgress) it.snackbarMessage else "Gateway latency test cancelled.") }
             }
         }
     }
@@ -1893,41 +2216,48 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun recordRoomSignalSample(surveyName: String, roomName: String) {
-        if (_uiState.value.isRecordingSurvey) return
+        if (deletionInProgress || _uiState.value.isRecordingSurvey) return
         val cleanRoom = roomName.trim()
         if (cleanRoom.isEmpty()) {
             showMessage("Enter a room or area name first.")
             return
         }
-        viewModelScope.launch {
+        val opEpoch = repository.currentEpoch
+        surveyJob = viewModelScope.launch {
             _uiState.update { it.copy(isRecordingSurvey = true) }
-            val samples = mutableListOf<Int>()
-            var lastMetrics = wifiDiagnosticsProvider.captureLiveMetrics()
-            repeat(5) {
-                val m = withContext(Dispatchers.IO) { wifiDiagnosticsProvider.captureLiveMetrics() }
-                lastMetrics = m
-                m.rssiDbm?.let { samples.add(it) }
-                delay(400L)
+            try {
+                val samples = mutableListOf<Int>()
+                var lastMetrics = wifiDiagnosticsProvider.captureLiveMetrics()
+                repeat(5) {
+                    if (!isActive || deletionInProgress || repository.currentEpoch != opEpoch) throw CancellationException()
+                    val m = withContext(Dispatchers.IO) { wifiDiagnosticsProvider.captureLiveMetrics() }
+                    lastMetrics = m
+                    m.rssiDbm?.let { samples.add(it) }
+                    delay(400L)
+                }
+                if (deletionInProgress || repository.currentEpoch != opEpoch) return@launch
+                if (samples.isEmpty()) {
+                    _uiState.update { it.copy(isRecordingSurvey = false, snackbarMessage = "Wi-Fi signal strength is currently unavailable.") }
+                    return@launch
+                }
+                val entry = SignalSurveyEntry(
+                    id = UUID.randomUUID().toString(),
+                    surveyName = surveyName.trim().ifBlank { "Home Survey" },
+                    roomName = cleanRoom,
+                    avgRssiDbm = samples.average().toInt(),
+                    minRssiDbm = samples.min(),
+                    maxRssiDbm = samples.max(),
+                    frequencyMhz = lastMetrics.frequencyMhz,
+                    channel = lastMetrics.channel,
+                    linkSpeedMbps = lastMetrics.linkSpeedMbps,
+                    ssid = lastMetrics.ssid,
+                    recordedAtEpochMs = System.currentTimeMillis()
+                )
+                _uiState.update { it.copy(isRecordingSurvey = false) }
+                handlePersistResult(repository.addSignalSurvey(entry, expectedEpoch = opEpoch), "Recorded $cleanRoom: ${entry.avgRssiDbm} dBm.")
+            } catch (_: CancellationException) {
+                _uiState.update { it.copy(isRecordingSurvey = false) }
             }
-            if (samples.isEmpty()) {
-                _uiState.update { it.copy(isRecordingSurvey = false, snackbarMessage = "Wi-Fi signal strength is currently unavailable.") }
-                return@launch
-            }
-            val entry = SignalSurveyEntry(
-                id = UUID.randomUUID().toString(),
-                surveyName = surveyName.trim().ifBlank { "Home Survey" },
-                roomName = cleanRoom,
-                avgRssiDbm = samples.average().toInt(),
-                minRssiDbm = samples.min(),
-                maxRssiDbm = samples.max(),
-                frequencyMhz = lastMetrics.frequencyMhz,
-                channel = lastMetrics.channel,
-                linkSpeedMbps = lastMetrics.linkSpeedMbps,
-                ssid = lastMetrics.ssid,
-                recordedAtEpochMs = System.currentTimeMillis()
-            )
-            _uiState.update { it.copy(isRecordingSurvey = false) }
-            handlePersistResult(repository.addSignalSurvey(entry), "Recorded $cleanRoom: ${entry.avgRssiDbm} dBm.")
         }
     }
 
@@ -1945,56 +2275,204 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
             showMessage(blockReason)
             return
         }
-        if (_uiState.value.isRunningOnlineCheck) return
-        viewModelScope.launch {
+        if (deletionInProgress || _uiState.value.isRunningOnlineCheck) return
+        val opEpoch = repository.currentEpoch
+        onlineCheckJob = viewModelScope.launch {
             _uiState.update { it.copy(isRunningOnlineCheck = true) }
-            val result = when (kind) {
-                "public_ip" -> OptionalOnlineDiagnostics.checkPublicIp(
-                    masterBlockAllExternalChecks = priv.masterBlockAllExternalChecks,
-                    onlineDiagnosticsEnabled = priv.onlineDiagnosticsEnabled
-                )
-                "connectivity" -> OptionalOnlineDiagnostics.checkInternetConnectivity(
-                    masterBlockAllExternalChecks = priv.masterBlockAllExternalChecks,
-                    onlineDiagnosticsEnabled = priv.onlineDiagnosticsEnabled
-                )
-                else -> OptionalOnlineDiagnostics.checkDnsResolution(
-                    currentPrivateDnsMode = _uiState.value.network.privateDnsMode,
-                    masterBlockAllExternalChecks = priv.masterBlockAllExternalChecks,
-                    onlineDiagnosticsEnabled = priv.onlineDiagnosticsEnabled
-                )
+            try {
+                val result = when (kind) {
+                    "public_ip" -> OptionalOnlineDiagnostics.checkPublicIp(
+                        masterBlockAllExternalChecks = priv.masterBlockAllExternalChecks,
+                        onlineDiagnosticsEnabled = priv.onlineDiagnosticsEnabled
+                    )
+                    "connectivity" -> OptionalOnlineDiagnostics.checkInternetConnectivity(
+                        masterBlockAllExternalChecks = priv.masterBlockAllExternalChecks,
+                        onlineDiagnosticsEnabled = priv.onlineDiagnosticsEnabled
+                    )
+                    else -> OptionalOnlineDiagnostics.checkDnsResolution(
+                        currentPrivateDnsMode = _uiState.value.network.privateDnsMode,
+                        masterBlockAllExternalChecks = priv.masterBlockAllExternalChecks,
+                        onlineDiagnosticsEnabled = priv.onlineDiagnosticsEnabled
+                    )
+                }
+                if (deletionInProgress || repository.currentEpoch != opEpoch) return@launch
+                _uiState.update { it.copy(isRunningOnlineCheck = false, onlineDiagnosticResult = result) }
+            } catch (_: CancellationException) {
+                _uiState.update { it.copy(isRunningOnlineCheck = false) }
             }
-            _uiState.update { it.copy(isRunningOnlineCheck = false, onlineDiagnosticResult = result) }
         }
     }
 
     fun loadHistorySnapshot(entry: ScanHistoryEntry) {
+        // The newest audit is the normal device list, so opening it is also the way back from an older one.
+        if (entry.id == persistedStore.scanHistory.firstOrNull()?.id) {
+            syncFromStore(persistedStore, showLatestAudit = true, snackbar = "Showing your latest audit (${entry.deviceCount} devices).")
+            closeSecondaryScreen()
+            return
+        }
+        val auditNet = entry.toAuditNetworkContext()
+        val shared = com.lanaudit.app.model.IdentityMemory.allSharedMacs(
+            persistedStore.sharedMacs,
+            persistedStore.devicePrefs,
+            com.lanaudit.app.model.IdentityMemory.detectSharedMacs(entry.devices.map { it.ip to it.mac })
+        )
         val enriched = entry.devices.map { d ->
-            val key = com.lanaudit.app.model.IdentityMemory.key(d)
-            val prefs = persistedStore.devicePrefs[key]
-            if (prefs != null) DeviceClassifier.classifyAndEnrich(d, prefs, _uiState.value.network) else d
+            val withId = if (com.lanaudit.app.model.IdentityMemory.mac(d.mac)?.let { it in shared } == true) {
+                d.copy(id = DeviceClassifier.stableDeviceKey(d.ip, d.mac, shared))
+            } else d
+            val prefs = com.lanaudit.app.model.IdentityMemory.lookupPrefs(withId, persistedStore.devicePrefs, shared)
+            if (prefs != null) DeviceClassifier.classifyAndEnrich(withId, prefs, auditNet) else withId
         }
         _uiState.update { state ->
             recomputeDerivedState(
                 state.copy(
                     devices = DeviceClassifier.sortDevices(enriched, state.sortOption),
+                    loadedHistoryEntry = entry,
+                    inventoryNetwork = auditNet,
+                    inventoryAuditId = entry.id,
+                    listRevision = state.listRevision + 1,
                     secondaryScreen = null,
                     lastCompletedAuditEpochMs = entry.timestampEpochMs,
-                    snackbarMessage = "Loaded audit snapshot (${entry.deviceCount} devices)."
+                    snackbarMessage = "Loaded past audit (${entry.deviceCount} devices). Exports use this audit; baseline saving is paused until a live audit runs."
                 )
             )
         }
     }
 
     fun deleteHistoryEntry(id: String) {
-        viewModelScope.launch { handlePersistResult(repository.deleteHistoryEntry(id), "Audit deleted.") }
+        viewModelScope.launch {
+            val clearLoaded = _uiState.value.loadedHistoryEntry?.id == id
+            handlePersistResult(
+                repository.deleteHistoryEntry(id),
+                successMessage = "Audit deleted.",
+                clearLoadedHistory = clearLoaded
+            )
+        }
     }
 
     fun clearHistory() {
-        viewModelScope.launch { handlePersistResult(repository.clearHistory(), "Audit history cleared.") }
+        viewModelScope.launch {
+            handlePersistResult(
+                repository.clearHistory(),
+                successMessage = "Audit history cleared.",
+                clearLoadedHistory = true
+            )
+        }
+    }
+
+    /** Wi-Fi access points from the Wi-Fi Lab list. Only makers missing from the built-in list are searched. */
+    fun searchNearbyManufacturers(macs: List<String>) {
+        if (deletionInProgress) return
+        nearbyMacs += macs
+        while (nearbyMacs.size > 300) nearbyMacs.remove(nearbyMacs.first())
+        searchManufacturers(macs, missingOnly = true)
+    }
+
+    /** Looks up every new prefix once (missing built-in makers first). Leftover queue items retry on the next audit. */
+    private fun searchManufacturers(macs: List<String>, missingOnly: Boolean = false) {
+        if (deletionInProgress) return
+        val opEpoch = repository.currentEpoch
+        makerEnqueueJob?.cancel()
+        makerEnqueueJob = viewModelScope.launch {
+            val now = System.currentTimeMillis()
+            val cache = persistedStore.manufacturerCache
+            val needsCheck = withContext(Dispatchers.Default) {
+                makerQueue.hasDue(macs, cache, now, missingOnly = missingOnly)
+            }
+            if (deletionInProgress || repository.currentEpoch != opEpoch) return@launch
+            if (!needsCheck && !makerQueue.hasPending()) return@launch
+            val privacy = persistedStore.privacySettings
+            if (privacy.manufacturerSearch == null) {
+                if (needsCheck) _uiState.update { it.copy(askManufacturerSearch = true) }
+                return@launch
+            }
+            if (!privacy.manufacturerSearchActive) return@launch
+            withContext(Dispatchers.Default) {
+                // Ensure offline OUI table is loaded before enqueueing on Main.
+                com.lanaudit.app.data.OuiDatabase.prewarm()
+            }
+            if (deletionInProgress || repository.currentEpoch != opEpoch) return@launch
+            makerQueue.enqueue(macs, persistedStore.manufacturerCache, System.currentTimeMillis(), missingOnly = missingOnly)
+            if (makerQueue.hasPending() && makerJob?.isActive != true) {
+                makerJob = viewModelScope.launch { drainMakerQueue(opEpoch) }
+            }
+        }
+    }
+
+    private suspend fun drainMakerQueue(opEpoch: Long) {
+        val answers = makerQueue.drain(
+            cache = persistedStore.manufacturerCache,
+            isAllowed = { !deletionInProgress && repository.currentEpoch == opEpoch && persistedStore.privacySettings.manufacturerSearchActive }
+        )
+        if (answers.isEmpty() || deletionInProgress || repository.currentEpoch != opEpoch) return
+        val res = repository.updateStoreResult(expectedEpoch = opEpoch) { store ->
+            val merged = store.manufacturerCache + answers
+            store.copy(
+                manufacturerCache = if (merged.size <= com.lanaudit.app.network.MakerSearch.MAX_CACHE) merged else
+                    merged.entries.sortedByDescending { it.value.checkedAtEpochMs }
+                        .take(com.lanaudit.app.network.MakerSearch.MAX_CACHE).associate { it.key to it.value }
+            )
+        }
+        if (deletionInProgress || repository.currentEpoch != opEpoch) return
+        if (res is PersistenceResult.Success) {
+            persistedStore = res.data
+            com.lanaudit.app.data.OuiDatabase.online = persistedStore.manufacturerCache
+            _uiState.update { state ->
+                recomputeDerivedState(
+                    state.copy(
+                        devices = state.devices.map(com.lanaudit.app.model.DeviceNames::refresh),
+                        makerRevision = state.makerRevision + 1,
+                        makerCount = com.lanaudit.app.data.OuiDatabase.online.size
+                    )
+                )
+            }
+        }
+    }
+
+    private fun triggerSearchForDevicesAndNearby() {
+        if (deletionInProgress) return
+        val opEpoch = repository.currentEpoch
+        val deviceMacs = _uiState.value.devices.mapNotNull { it.mac }
+        val nearby = nearbyMacs.toList()
+        makerEnqueueJob?.cancel()
+        makerEnqueueJob = viewModelScope.launch {
+            val now = System.currentTimeMillis()
+            val cache = persistedStore.manufacturerCache
+            val needsCheck = withContext(Dispatchers.Default) {
+                com.lanaudit.app.data.OuiDatabase.prewarm()
+                makerQueue.hasDue(deviceMacs, cache, now, missingOnly = false) ||
+                    makerQueue.hasDue(nearby, cache, now, missingOnly = true)
+            }
+            if (deletionInProgress || repository.currentEpoch != opEpoch) return@launch
+            if (!needsCheck && !makerQueue.hasPending()) return@launch
+            if (!persistedStore.privacySettings.manufacturerSearchActive) return@launch
+            val enqueueNow = System.currentTimeMillis()
+            val latestCache = persistedStore.manufacturerCache
+            makerQueue.enqueue(deviceMacs, latestCache, enqueueNow, missingOnly = false)
+            makerQueue.enqueue(nearby, latestCache, enqueueNow, missingOnly = true)
+            if (makerQueue.hasPending() && makerJob?.isActive != true) {
+                makerJob = viewModelScope.launch { drainMakerQueue(opEpoch) }
+            }
+        }
+    }
+
+    /** One choice, remembered. Turning it on also lifts the master block and searches devices plus nearby Wi-Fi. */
+    fun setManufacturerSearch(enabled: Boolean) {
+        _uiState.update { it.copy(askManufacturerSearch = false) }
+        viewModelScope.launch {
+            val res = repository.updatePrivacySettings {
+                it.copy(
+                    manufacturerSearch = enabled,
+                    masterBlockAllExternalChecks = if (enabled) false else it.masterBlockAllExternalChecks
+                )
+            }
+            if (handlePersistResult(res) && enabled) triggerSearchForDevicesAndNearby()
+        }
     }
 
     fun updatePrivacySettings(transform: (AppPrivacySettings) -> AppPrivacySettings) {
         viewModelScope.launch {
+            val wasSearchActive = persistedStore.privacySettings.manufacturerSearchActive
             val res = repository.updatePrivacySettings(transform)
             if (handlePersistResult(res)) {
                 val p = persistedStore.privacySettings
@@ -2007,6 +2485,9 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
                             initialLaunch = false
                         )
                     )
+                }
+                if (!wasSearchActive && p.manufacturerSearchActive) {
+                    triggerSearchForDevicesAndNearby()
                 }
             }
         }
@@ -2032,41 +2513,157 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun deleteAllData() {
+        if (deletionInProgress) return
         viewModelScope.launch {
-            // C4 FIX: Drain & invalidate any active monitoring session before stopping & deleting!
-            repository.invalidateAndDrainMonitoring()
-            NetworkMonitorService.stop(getApplication())
-            val prev = _uiState.value.pendingBackupPreview
-            if (prev != null) repository.discardPendingBackupPreview(prev)
-            val res = repository.deleteAllApplicationData()
-            val net = networkInfoProvider.getCurrentNetworkInfo()
-            val wifi = wifiDiagnosticsProvider.captureLiveMetrics()
-            handlePersistResult(
-                result = res,
-                successMessage = "All local LAN Audit data & attachments deleted and keystore key reset.",
-                devicesOverride = emptyList(),
-                net = net,
-                wifi = wifi,
-                lastAuditTs = null
-            )
+            deletionInProgress = true
+            try {
+                backupCancelledFlag = true
+                // Stop and wait for ALL active scans, Wi-Fi logging, diagnostics, and manufacturer searches BEFORE wiping!
+                val activeJobs = listOf(
+                    activeScanJob,
+                    liveWifiJob,
+                    timedWifiJob,
+                    latencyJob,
+                    faultJob,
+                    surveyJob,
+                    onlineCheckJob,
+                    speedTestJob,
+                    selfTestJob,
+                    singleDeviceInspectJob,
+                    rtspCheckJob,
+                    makerEnqueueJob,
+                    makerJob,
+                    backupJob
+                )
+                activeScanJob = null
+                liveWifiJob = null
+                timedWifiJob = null
+                latencyJob = null
+                faultJob = null
+                surveyJob = null
+                onlineCheckJob = null
+                speedTestJob = null
+                selfTestJob = null
+                singleDeviceInspectJob = null
+                rtspCheckJob = null
+                makerEnqueueJob = null
+                makerJob = null
+                backupJob = null
+
+                // C4 FIX: Drain & invalidate any active monitoring session before stopping & deleting!
+                repository.invalidateAndDrainMonitoring()
+                NetworkMonitorService.stop(getApplication())
+
+                stopJobsAndClearInMemory(activeJobs) {
+                    makerQueue.clear()
+                    nearbyMacs.clear()
+                    com.lanaudit.app.data.OuiDatabase.online = emptyMap()
+                    manualRouterConfirmationToken = null
+                    pendingAnalyticsExport = null
+                }
+
+                val prev = _uiState.value.pendingBackupPreview
+                if (prev != null) repository.discardPendingBackupPreview(prev)
+                val res = repository.deleteAllApplicationData()
+                val net = networkInfoProvider.getCurrentNetworkInfo()
+                val wifi = wifiDiagnosticsProvider.captureLiveMetrics()
+
+                if (res is PersistenceResult.Failure && res.previousDataPreserved) {
+                    // Wipe aborted before destructive work (e.g. marker write failure); preserve visible data and show error.
+                    persistedStore = repository.storeFlow.value.store
+                    syncFromStore(persistedStore, net = net, wifi = wifi, snackbar = res.message)
+                } else {
+                    // Clear all transient/in-memory diagnostic & UI state cleanly before syncing the wiped store.
+                    _uiState.update { state ->
+                        state.copy(
+                            scanProgress = ScanProgress(),
+                            devices = emptyList(),
+                            loadedHistoryEntry = null,
+                            inventoryNetwork = null,
+                            inventoryAuditId = null,
+                            listRevision = state.listRevision + 1,
+                            lastCompletedAuditEpochMs = null,
+                            manualBaselineResolutions = emptyMap(),
+                            liveRssiSamples = emptyList(),
+                            isMeasuringLatency = false,
+                            latencyProgressText = "",
+                            latestLatency = null,
+                            isRecordingSurvey = false,
+                            onlineDiagnosticResult = null,
+                            isRunningOnlineCheck = false,
+                            isRunningFaultFinder = false,
+                            isRunningSpeedTest = false,
+                            isRunningSelfTest = false,
+                            selfTestReport = null,
+                            isInspectingSingleDevice = false,
+                            isCheckingRtsp = false,
+                            wifiSessionActive = false,
+                            wifiSessionRemainingSec = 0,
+                            secondaryScreen = null,
+                            pendingBackupPreview = null,
+                            askManufacturerSearch = false,
+                            makerRevision = state.makerRevision + 1,
+                            makerCount = 0
+                        )
+                    }
+
+                    // After a failed delete the store is empty too, so the old copy held here must not be shown or saved again.
+                    if (res is PersistenceResult.Failure) {
+                        persistedStore = repository.storeFlow.value.store
+                        syncFromStore(persistedStore, net = net, wifi = wifi, devicesOverride = emptyList(), clearLoadedHistory = true, snackbar = res.message)
+                    } else handlePersistResult(
+                        result = res,
+                        successMessage = "All local LAN Audit data & attachments deleted and keystore key reset.",
+                        devicesOverride = emptyList(),
+                        net = net,
+                        wifi = wifi,
+                        lastAuditTs = null,
+                        clearLoadedHistory = true
+                    )
+                }
+            } finally {
+                deletionInProgress = false
+            }
         }
     }
 
     fun buildRedactionPreview(): RedactedReportModel {
-        val state = _uiState.value
+        val ctx = PastAuditExportResolver.resolve(_uiState.value)
         return RedactionEngine.buildRedactedModel(
-            network = state.network,
-            devices = state.devices,
-            assessment = state.securityAssessment,
-            comparison = state.baselineComparison,
-            wifiMetrics = state.wifiLiveMetrics,
-            surveys = state.signalSurveys
+            network = ctx.network,
+            devices = ctx.devices,
+            assessment = ctx.assessment,
+            comparison = ctx.comparison,
+            wifiMetrics = ctx.wifiMetrics,
+            surveys = ctx.surveys,
+            generatedAtEpochMs = ctx.generatedAtEpochMs
         )
     }
 
-    fun buildSummaryReport(devicesOverride: List<DeviceInfo>? = null): String {
-        val state = _uiState.value
-        return ExportFormatter.toSummaryReport(state.network, devicesOverride ?: state.devices, state.securityAssessment)
+    fun buildSummaryReport(historyEntry: ScanHistoryEntry? = null): String {
+        val ctx = PastAuditExportResolver.resolve(_uiState.value, historyEntry)
+        return ExportFormatter.toSummaryReport(
+            network = ctx.network,
+            devices = ctx.devices,
+            assessment = ctx.assessment,
+            generatedAtEpochMs = ctx.generatedAtEpochMs
+        )
+    }
+
+    /** Safe to share publicly: built strictly from the allow-listed redaction model. */
+    fun buildRedactedSummary(historyEntry: ScanHistoryEntry? = null): String {
+        val ctx = PastAuditExportResolver.resolve(_uiState.value, historyEntry)
+        return ExportFormatter.toRedactedSummary(
+            RedactionEngine.buildRedactedModel(
+                network = ctx.network,
+                devices = ctx.devices,
+                assessment = ctx.assessment,
+                comparison = ctx.comparison,
+                wifiMetrics = ctx.wifiMetrics,
+                surveys = ctx.surveys,
+                generatedAtEpochMs = ctx.generatedAtEpochMs
+            )
+        )
     }
 
     fun buildBroadbandSummaryText(): String {
@@ -2130,41 +2727,44 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val state = _uiState.value
+            val auditCtx = PastAuditExportResolver.resolve(state)
             when (kind) {
                 ExportKind.PDF_FULL, ExportKind.PDF_REDACTED -> {
                     PdfReportGenerator.writePdfReport(
                         outputStream = outputStream,
-                        network = state.network,
-                        devices = state.devices,
-                        assessment = state.securityAssessment,
-                        comparison = state.baselineComparison,
-                        wifiMetrics = state.wifiLiveMetrics,
-                        surveys = state.signalSurveys,
-                        redacted = kind.redacted
+                        network = auditCtx.network,
+                        devices = auditCtx.devices,
+                        assessment = auditCtx.assessment,
+                        comparison = auditCtx.comparison,
+                        wifiMetrics = auditCtx.wifiMetrics,
+                        surveys = auditCtx.surveys,
+                        redacted = kind.redacted,
+                        generatedAtEpochMs = auditCtx.generatedAtEpochMs
                     )
                 }
                 ExportKind.CSV_FULL -> {
-                    outputStream.write(ExportFormatter.toCsv(state.devices).toByteArray(Charsets.UTF_8))
+                    outputStream.write(ExportFormatter.toCsv(auditCtx.devices).toByteArray(Charsets.UTF_8))
                 }
                 ExportKind.CSV_REDACTED -> {
                     outputStream.write(
                         ExportFormatter.toRedactedCsv(
-                            state.network,
-                            state.devices,
-                            state.securityAssessment,
-                            state.baselineComparison
+                            auditCtx.network,
+                            auditCtx.devices,
+                            auditCtx.assessment,
+                            auditCtx.comparison
                         ).toByteArray(Charsets.UTF_8)
                     )
                 }
                 ExportKind.JSON_FULL, ExportKind.JSON_REDACTED -> {
                     val jsonStr = ExportFormatter.toJsonExport(
-                        network = state.network,
-                        devices = state.devices,
-                        assessment = state.securityAssessment,
-                        comparison = state.baselineComparison,
-                        wifiMetrics = state.wifiLiveMetrics,
-                        surveys = state.signalSurveys,
-                        redacted = kind.redacted
+                        network = auditCtx.network,
+                        devices = auditCtx.devices,
+                        assessment = auditCtx.assessment,
+                        comparison = auditCtx.comparison,
+                        wifiMetrics = auditCtx.wifiMetrics,
+                        surveys = auditCtx.surveys,
+                        redacted = kind.redacted,
+                        generatedAtEpochMs = auditCtx.generatedAtEpochMs
                     )
                     outputStream.write(jsonStr.toByteArray(Charsets.UTF_8))
                 }
@@ -2240,39 +2840,45 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
 
     suspend fun restoreEncryptedBackup(inputStream: InputStream, passphrase: CharArray): PersistenceResult<PersistedAuditStore> {
         val bytes = withContext(Dispatchers.IO) { inputStream.readBytes() }
-        val res = repository.restoreFromEncryptedBackupBytes(bytes, passphrase)
-        val lastDevices = (res as? PersistenceResult.Success)?.data?.scanHistory?.firstOrNull()?.devices
+        var res = repository.restoreFromEncryptedBackupBytes(bytes, passphrase)
+        if (res is PersistenceResult.Success) res = res.copy(data = closeInterruptedMonitoring(res.data))
         handlePersistResult(
             result = res,
             successMessage = "Encrypted backup validated and restored.",
-            devicesOverride = lastDevices
+            showLatestAudit = true
         )
         return res
     }
 
     private fun reapplyPrefsAndSync(snackbar: String? = null) {
-        val net = _uiState.value.network
-        val refreshed = _uiState.value.devices.map { d ->
-            val key = com.lanaudit.app.model.IdentityMemory.key(d)
-            val prefs = persistedStore.devicePrefs[key]
+        val state = _uiState.value
+        val net = state.listNetwork
+        val shared = currentSharedMacs()
+        val refreshed = state.devices.map { d ->
+            val prefs = com.lanaudit.app.model.IdentityMemory.lookupPrefs(d, persistedStore.devicePrefs, shared)
                 ?: DeviceUserPrefs()
             DeviceClassifier.classifyAndEnrich(d, prefs, net)
         }
         syncFromStore(persistedStore, devicesOverride = refreshed, snackbar = snackbar)
     }
 
-    private fun replaceDevice(updated: DeviceInfo) {
-        val nextList = _uiState.value.devices.map { existing ->
-            if (existing.ip == updated.ip) updated else existing
-        }
+    /** Adds a finished check to the device it was started on. False when that device or its list has gone since. */
+    private fun applyCheck(target: DeviceInfo, listRevision: Long, result: (DeviceInfo) -> DeviceInfo): Boolean {
+        val shared = currentSharedMacs()
+        var applied = false
         _uiState.update { state ->
+            val row = state.rowForCheck(target, listRevision)
+            applied = row != null
+            if (row == null) return@update state
+            val prefs = com.lanaudit.app.model.IdentityMemory.lookupPrefs(row, persistedStore.devicePrefs, shared) ?: DeviceUserPrefs()
+            val checked = DeviceClassifier.classifyAndEnrich(
+                result(row).copy(lastSeenEpochMs = maxOf(row.lastSeenEpochMs, System.currentTimeMillis())), prefs, state.listNetwork
+            )
             recomputeDerivedState(
-                state.copy(
-                    devices = DeviceClassifier.sortDevices(nextList, state.sortOption),
-                    secondaryScreen = SecondaryScreen.DeviceDetail(updated.id)
-                )
+                state.copy(devices = DeviceClassifier.sortDevices(state.devices.map { if (it === row) checked else it }, state.sortOption))
             )
         }
+        return applied
     }
 
     private fun syncFromStore(
@@ -2280,14 +2886,39 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
         net: NetworkContextInfo? = null,
         wifi: WifiLiveMetrics? = null,
         devicesOverride: List<DeviceInfo>? = null,
+        devicesNetwork: NetworkContextInfo? = null,
         lastAuditTs: Long? = null,
+        clearLoadedHistory: Boolean = false,
+        showLatestAudit: Boolean = false,
         snackbar: String? = null
     ) {
+        com.lanaudit.app.data.OuiDatabase.online = store.manufacturerCache
         _uiState.update { prev ->
-            val nextDevices = devicesOverride?.map { device ->
-                com.lanaudit.app.model.DeviceNames.refresh(com.lanaudit.app.model.IdentityMemory.restoreEdits(device, store.devicePrefs))
-            } ?: prev.devices
+            val list = nextInventory(
+                previous = prev,
+                history = store.scanHistory,
+                replacement = devicesOverride,
+                replacementNetwork = devicesNetwork,
+                closeOpenedAudit = clearLoadedHistory,
+                showLatestAudit = showLatestAudit
+            )
+            val shared = com.lanaudit.app.model.IdentityMemory.allSharedMacs(
+                store.sharedMacs,
+                store.devicePrefs,
+                com.lanaudit.app.model.IdentityMemory.detectSharedMacs((list.devices ?: prev.devices).map { it.ip to it.mac })
+            )
+            val nextDevices = list.devices?.map { device ->
+                com.lanaudit.app.model.DeviceNames.refresh(
+                    if (list.openedAudit == null) withSavedDetails(device, store.devicePrefs, shared, list.network)
+                    else com.lanaudit.app.model.IdentityMemory.restoreEdits(device, store.devicePrefs, shared)
+                )
+            }
             val nextNet = net ?: prev.network
+            val nextLastAuditTs = resolveLastCompletedAuditEpochMs(
+                history = store.scanHistory,
+                loadedHistoryEntry = list.openedAudit,
+                explicitTimestamp = lastAuditTs
+            )
             val next = prev.copy(
                 network = nextNet,
                 wifiLiveMetrics = wifi ?: prev.wifiLiveMetrics,
@@ -2305,7 +2936,12 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
                 lastBackupDeliveryState = store.lastBackupDeliveryState,
                 lastBackupStatusNote = store.lastBackupStatusNote,
                 lastSuccessfulSaveEpochMs = store.lastSuccessfulSaveEpochMs,
-                devices = nextDevices,
+                devices = inventoryAfterSync(prev, list.openedAudit, nextDevices),
+                manualBaselineResolutions = list.manualMatches,
+                loadedHistoryEntry = list.openedAudit,
+                inventoryNetwork = list.network,
+                inventoryAuditId = list.auditId,
+                listRevision = if (list.isNewList) prev.listRevision + 1 else prev.listRevision,
                 networkProfiles = store.networkProfiles,
                 activeProfileId = store.activeProfileId,
                 history = store.scanHistory,
@@ -2314,7 +2950,7 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
                 latencyHistory = store.latencyHistory,
                 privacySettings = store.privacySettings,
                 monitoringSettings = store.monitoringSettings,
-                lastCompletedAuditEpochMs = lastAuditTs ?: prev.lastCompletedAuditEpochMs ?: store.scanHistory.firstOrNull()?.timestampEpochMs,
+                lastCompletedAuditEpochMs = nextLastAuditTs,
                 snackbarMessage = snackbar ?: prev.snackbarMessage,
                 // v3.0
                 dashboardPrefs = store.dashboardPrefs,
@@ -2342,7 +2978,8 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
                 ipAllocations = store.ipAllocations,
                 virtualFloorWalls = store.virtualFloorWalls,
                 proposedApNodes = store.proposedApNodes,
-                playbookCompletedStepIds = store.playbookCompletedStepIds
+                playbookCompletedStepIds = store.playbookCompletedStepIds,
+                makerCount = store.manufacturerCache.size
             )
             recomputeDerivedState(next)
         }
@@ -2351,7 +2988,7 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
     private fun recomputeDerivedState(state: LanAuditUiState): LanAuditUiState {
         val profile = state.activeProfile
         val gwDevice = state.devices.firstOrNull { it.isGateway }
-        val currentRouterIdentity = RouterIdentityMatcher.buildCurrentIdentity(state.network, gwDevice?.mac)
+        val currentRouterIdentity = RouterIdentityMatcher.buildCurrentIdentity(state.listNetwork, gwDevice?.mac)
         val routerResolution = RouterIdentityMatcher.resolveForCurrentGateway(
             activeProfile = profile,
             allRecords = persistedStore.routerVerifications,
@@ -2359,34 +2996,45 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
             manualIdentityConfirmedForKey = manualRouterConfirmationToken
         )
 
-        val comparison = if (profile?.baseline != null && state.devices.isNotEmpty()) {
+        val syncedDevices = if (!state.isViewingPastAudit) {
+            applyRouterChecklist(state.devices, routerResolution.activeCheckedIds)
+        } else {
+            state.devices
+        }
+
+        val comparison = if (!state.isViewingPastAudit && profile?.baseline != null && syncedDevices.isNotEmpty()) {
             BaselineComparisonEngine.compare(
                 profile = profile,
-                currentNetwork = state.network,
-                currentDevices = state.devices,
+                currentNetwork = state.listNetwork,
+                currentDevices = syncedDevices,
                 shizukuAvailable = state.shizukuState == ShizukuState.READY,
                 locationPermissionGranted = locationPermissionGranted,
                 manualResolutions = state.manualBaselineResolutions
             )
         } else null
 
-        val assessment = SecurityScoringEngine.evaluate(
-            network = state.network,
-            devices = state.devices,
-            routerChecklistCheckedIds = routerResolution.activeCheckedIds,
-            baselineExists = profile?.baseline != null,
-            baselineComparison = comparison
-        )
+        val assessment = if (state.loadedHistoryEntry != null) {
+            PastAuditExportResolver.resolve(state, state.loadedHistoryEntry).assessment
+        } else {
+            SecurityScoringEngine.evaluate(
+                network = state.listNetwork,
+                devices = syncedDevices,
+                routerChecklistCheckedIds = routerResolution.activeCheckedIds,
+                baselineExists = profile?.baseline != null,
+                baselineComparison = comparison
+            )
+        }
 
         val outageSummary = OutageAnalyticsEngine.summarise(
             events = state.outageEvents,
-            spans = state.monitoringSpans
+            spans = state.monitoringSpans,
+            monitoringNow = state.isMonitoringRunning
         )
 
         val vpnEval = VpnPrivacyEngine.evaluate(
             network = state.network,
             expectation = state.vpnExpectation,
-            baseline = profile?.baseline,
+            baseline = state.connectedProfile?.baseline,
             vpnEvents = state.vpnEvents
         )
 
@@ -2411,7 +3059,9 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
             NetworkBriefingEngine.Inputs(
                 network = state.network,
                 activeProfile = profile,
-                devices = state.devices,
+                connectedProfile = state.connectedProfile,
+                listNetwork = state.listNetwork,
+                devices = syncedDevices,
                 comparison = comparison,
                 securityAssessment = assessment,
                 vpnEvaluation = vpnEval,
@@ -2425,11 +3075,10 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
             )
         )
 
-        val comparable = comparableHistory(state)
         val ipam = if (!SubnetIpamEngine.supportsPlan(state.network)) null else SubnetIpamEngine.buildReport(
             network = state.network,
-            liveDevices = comparable.maxByOrNull { it.timestampEpochMs }?.devices.orEmpty(),
-            scanHistory = comparable,
+            liveDevices = state.lastAuditHere(),
+            scanHistory = state.auditsOf(state.network),
             allocations = state.ipAllocations
         )
 
@@ -2437,7 +3086,7 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
             InteractivePlaybookEngine.LiveContext(
                 network = state.network,
                 activeProfile = profile,
-                devices = state.devices,
+                devices = syncedDevices,
                 privacySettings = state.privacySettings,
                 lastBackupVerifiedEpochMs = state.lastBackupVerifiedEpochMs,
                 outageEvents = state.outageEvents,
@@ -2449,12 +3098,13 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
 
         val travel = TravelReadinessEngine.evaluate(
             network = state.network,
-            activeProfile = profile,
+            activeProfile = state.connectedProfile,
             vpnExpectation = state.vpnExpectation,
             privacySettings = state.privacySettings
         )
 
         return state.copy(
+            devices = syncedDevices,
             routerResolution = routerResolution,
             baselineComparison = comparison,
             securityAssessment = assessment,
@@ -2475,17 +3125,8 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
     // v4.9.2 MASTER FLAGSHIP ACTIONS
     // ============================================================
 
-    private fun comparableHistory(state: LanAuditUiState): List<ScanHistoryEntry> {
-        val net = state.network
-        if (!net.isWifiConnected || net.subnetCidr.isNullOrBlank() || net.wifiSsid.isNullOrBlank()) return emptyList()
-        return state.history.filter {
-            it.subnetCidr == net.subnetCidr && it.wifiSsid == net.wifiSsid &&
-                it.gatewayIp == net.gatewayIp && it.networkProfileId == state.activeProfileId
-        }
-    }
-
     fun computeDevicePulse(device: DeviceInfo): DevicePulseProfile =
-        DevicePulseEngine.analyse(device, comparableHistory(_uiState.value))
+        DevicePulseEngine.analyse(device, _uiState.value.let { it.auditsOf(it.listNetwork) })
 
     fun saveIpAllocation(note: IpAllocationNote) {
         viewModelScope.launch {
@@ -2574,11 +3215,316 @@ class LanAuditViewModel(application: Application) : AndroidViewModel(application
 
     override fun onCleared() {
         super.onCleared()
+        pendingPicker.wipe()
         activeScanJob?.cancel()
         latencyJob?.cancel()
         liveWifiJob?.cancel()
         timedWifiJob?.cancel()
         faultJob?.cancel()
+        surveyJob?.cancel()
+        onlineCheckJob?.cancel()
+        speedTestJob?.cancel()
+        selfTestJob?.cancel()
+        singleDeviceInspectJob?.cancel()
+        rtspCheckJob?.cancel()
+        makerEnqueueJob?.cancel()
+        makerJob?.cancel()
+        backupJob?.cancel()
         shizukuBridge.release()
     }
 }
+
+/** Resolved audit bundle used uniformly by PDF/CSV/JSON exports, redaction previews, and Share summary. */
+internal data class AuditExportContext(
+    val network: NetworkContextInfo,
+    val devices: List<DeviceInfo>,
+    val assessment: SecurityAssessment?,
+    val comparison: BaselineComparisonResult?,
+    val wifiMetrics: WifiLiveMetrics?,
+    val surveys: List<SignalSurveyEntry>,
+    val generatedAtEpochMs: Long
+)
+
+/** Which device list to show after saved data changes. A null [devices] means the list on screen stays as it is. */
+internal data class NextInventory(
+    val openedAudit: ScanHistoryEntry?,
+    val devices: List<DeviceInfo>?,
+    val network: NetworkContextInfo?,
+    val auditId: String?,
+    val manualMatches: Map<String, String>,
+    /** Another audit's devices, not an edit of the ones on screen. */
+    val isNewList: Boolean
+)
+
+/**
+ * The newest audit is the normal device list. It is shown on launch, after a restore, and whenever the audit on
+ * screen is closed, deleted or cleared. An older audit stays open only while it exists and is not the newest.
+ *
+ * A [replacement] is either an edit of the list on screen or, with [closeOpenedAudit], the result of a new audit.
+ */
+internal fun nextInventory(
+    previous: LanAuditUiState,
+    history: List<ScanHistoryEntry>,
+    replacement: List<DeviceInfo>? = null,
+    replacementNetwork: NetworkContextInfo? = null,
+    closeOpenedAudit: Boolean = false,
+    showLatestAudit: Boolean = false
+): NextInventory {
+    val latest = history.firstOrNull()
+    val opened = previous.loadedHistoryEntry?.takeIf { entry ->
+        !showLatestAudit && !closeOpenedAudit && entry.id != latest?.id && history.any { it.id == entry.id }
+    }
+    val shownAuditIsGone = (previous.isViewingPastAudit && opened == null) ||
+        (previous.inventoryAuditId != null && history.none { it.id == previous.inventoryAuditId })
+    val useLatest = showLatestAudit || (replacement == null && shownAuditIsGone)
+    if (useLatest) {
+        return NextInventory(null, latest?.devices.orEmpty(), latest?.toAuditNetworkContext(), latest?.id, emptyMap(), isNewList = true)
+    }
+    val before = previous.inventoryNetwork
+    val network = when {
+        replacement == null -> before
+        replacement.isEmpty() -> null
+        else -> replacementNetwork ?: before
+    }
+    val isNewAudit = replacement != null && closeOpenedAudit
+    val manualMatches = when {
+        before != null && network != null &&
+            com.lanaudit.app.model.IdentityMemory.clearlyDifferent(before, network) -> emptyMap()
+        // An address can belong to another device by the next audit, so only devices with their own MAC keep a match.
+        isNewAudit -> {
+            val known = replacement.orEmpty()
+                .filter { com.lanaudit.app.model.IdentityMemory.mac(it.mac) != null && '@' !in it.id }
+                .flatMap { listOf(it.id, "${it.id}|${it.ip}") }
+                .toSet()
+            previous.manualBaselineResolutions.filterKeys { it in known }
+        }
+        else -> previous.manualBaselineResolutions
+    }
+    return NextInventory(opened, replacement, network, if (isNewAudit) latest?.id else previous.inventoryAuditId, manualMatches, isNewAudit)
+}
+
+internal fun inventoryAfterSync(
+    previous: LanAuditUiState,
+    loaded: ScanHistoryEntry?,
+    replacement: List<DeviceInfo>?
+): List<DeviceInfo> = replacement ?: if (previous.isViewingPastAudit && loaded == null) emptyList() else previous.devices
+
+internal object PastAuditExportResolver {
+    fun resolve(
+        state: LanAuditUiState,
+        explicitHistoryEntry: ScanHistoryEntry? = null,
+        nowEpochMs: Long = System.currentTimeMillis()
+    ): AuditExportContext {
+        val past = explicitHistoryEntry ?: state.loadedHistoryEntry
+        if (past != null) {
+            val auditNet = past.toAuditNetworkContext()
+            val auditDevices = past.devices
+            val assessment = if (past.securityScore != null) {
+                val base = SecurityScoringEngine.evaluate(
+                    network = auditNet,
+                    devices = auditDevices,
+                    routerChecklistCheckedIds = emptySet(),
+                    baselineExists = false,
+                    baselineComparison = null,
+                    nowEpochMs = past.timestampEpochMs
+                )
+                val resolvedCoverage = past.coveragePercent ?: base.coveragePercent
+                base.copy(
+                    score = past.securityScore,
+                    coveragePercent = resolvedCoverage,
+                    insufficientData = resolvedCoverage < 35
+                )
+            } else null
+            return AuditExportContext(
+                network = auditNet,
+                devices = auditDevices,
+                assessment = assessment,
+                comparison = null,
+                wifiMetrics = null,
+                surveys = emptyList(),
+                generatedAtEpochMs = past.timestampEpochMs
+            )
+        }
+        return AuditExportContext(
+            network = state.listNetwork,
+            devices = state.devices,
+            assessment = state.securityAssessment,
+            comparison = state.baselineComparison,
+            // Live signal readings describe the network the phone is on now, so they stay out anywhere else.
+            wifiMetrics = state.wifiLiveMetrics.takeIf { state.inventoryNetwork == null || state.isOnListNetwork },
+            surveys = state.signalSurveys,
+            generatedAtEpochMs = nowEpochMs
+        )
+    }
+}
+
+/** Runs a timed Wi-Fi diagnostic session strictly against the monotonic clock so 30s stops at 30s. */
+internal suspend fun runClockedWifiSession(
+    durationSeconds: Int,
+    sampleIntervalMs: Long = 2_000L,
+    clockMs: () -> Long = { SystemClock.elapsedRealtime() },
+    sleep: suspend (Long) -> Unit = { delay(it) },
+    onTick: suspend (remainingSeconds: Int) -> Unit
+) {
+    val safeDuration = durationSeconds.coerceIn(15, 300)
+    val deadlineMs = clockMs() + safeDuration * 1_000L
+    while (true) {
+        val nowMs = clockMs()
+        val remainingMs = deadlineMs - nowMs
+        if (remainingMs <= 0L) break
+        val remainingSec = ((remainingMs + 999L) / 1_000L).toInt().coerceAtLeast(1)
+        onTick(remainingSec)
+        val leftMs = deadlineMs - clockMs()
+        if (leftMs <= 0L) break
+        sleep(minOf(sampleIntervalMs, leftMs))
+    }
+}
+
+/** Computes the displayed last-audit timestamp cleanly from remaining history (clears when history is empty). */
+internal fun resolveLastCompletedAuditEpochMs(
+    history: List<ScanHistoryEntry>,
+    loadedHistoryEntry: ScanHistoryEntry? = null,
+    explicitTimestamp: Long? = null
+): Long? {
+    if (explicitTimestamp != null) return explicitTimestamp
+    if (loadedHistoryEntry != null && history.any { it.id == loadedHistoryEntry.id }) {
+        return loadedHistoryEntry.timestampEpochMs
+    }
+    return history.maxOfOrNull { it.timestampEpochMs }
+}
+
+/** Cancels and awaits every active job before running [clearMemory] so nothing can write back afterwards. */
+internal suspend fun stopJobsAndClearInMemory(
+    jobs: List<Job?>,
+    clearMemory: () -> Unit
+) {
+    for (job in jobs) {
+        job?.cancelAndJoin()
+    }
+    clearMemory()
+}
+
+/** Saved audits of [net], leaving out any that belong to a different saved network. */
+internal fun LanAuditUiState.auditsOf(net: NetworkContextInfo): List<ScanHistoryEntry> {
+    if (!net.isWifiConnected) return emptyList()
+    val gatewayMac = devices.singleOrNull { it.isGateway }?.mac
+    val profileId = activeProfile?.id
+    return history.filter {
+        com.lanaudit.app.model.IdentityMemory.sameNetwork(net, gatewayMac, it) &&
+            (it.networkProfileId == null || it.networkProfileId == profileId)
+    }
+}
+
+/**
+ * What the address planner counts as the last audit here. On the list's own network that is the list on screen, also
+ * when neither the Wi-Fi name nor the router's hardware address can be read.
+ */
+internal fun LanAuditUiState.lastAuditHere(): List<DeviceInfo> =
+    if (isOnListNetwork && inventoryNetwork != null) devices
+    else auditsOf(network).maxByOrNull { it.timestampEpochMs }?.devices.orEmpty()
+
+internal const val AWAY_FROM_LIST = "Connect to the network this device list came from first."
+internal const val PAST_AUDIT_CHECK = "This is a past audit. Open your latest audit or run a new one to check a device."
+
+/** The phone cannot reach the devices on this list, or a past snapshot is open, so live probing is blocked. */
+internal fun LanAuditUiState.isAwayFromList(): Boolean = isViewingPastAudit || !network.isWifiConnected || isListFromAnotherNetwork
+
+/** Why this list must not be saved as a baseline with the phone's current network details, or null when it can. */
+internal fun LanAuditUiState.baselineNetworkProblem(): String? = when {
+    !network.isWifiConnected -> "Connect to this network's Wi-Fi before saving a trusted baseline."
+    isListFromAnotherNetwork -> "This device list came from a different network. Run an audit here before saving a trusted baseline."
+    else -> null
+}
+
+/** True when any of these addresses is on [net]'s own subnet. */
+private fun List<String>.anyOn(net: NetworkContextInfo?): Boolean {
+    val subnet = net?.subnetCidr ?: return false
+    val prefix = subnet.substringAfter('/', "").toIntOrNull() ?: return false
+    return any { com.lanaudit.app.network.SubnetMath.toSubnetCidr(it, prefix) == subnet }
+}
+
+/**
+ * Devices a pasted router list ([importedIps]) joins. Never an older audit's and never another network's: away from
+ * the list's own network, only the pasted addresses can show that they belong to it.
+ */
+internal fun LanAuditUiState.liveDevicesForImport(importedIps: List<String> = emptyList()): List<DeviceInfo> = when {
+    isViewingPastAudit -> emptyList()
+    isOnListNetwork -> devices
+    isListFromAnotherNetwork -> if (importedIps.anyOn(inventoryNetwork) && !importedIps.anyOn(network)) devices else emptyList()
+    importedIps.isEmpty() || inventoryNetwork?.subnetCidr == null || importedIps.anyOn(inventoryNetwork) -> devices
+    else -> emptyList()
+}
+
+/** What to double-check about a pasted router list, or an empty text. Nothing is blocked: a router can run several ranges. */
+internal fun importWarnings(records: List<com.lanaudit.app.data.ImportedClientRecord>, before: LanAuditUiState): String {
+    val ips = records.map { it.ip }
+    val clashes = records.filter { it.conflicting }.map { it.ip }
+    val subnet = before.network.subnetCidr
+    return buildString {
+        if (clashes.isNotEmpty()) {
+            append(" ${clashes.joinToString()} ${if (clashes.size == 1) "was" else "were"} listed with two different MACs, so that MAC and name were left out.")
+        }
+        if (before.network.isWifiConnected && subnet != null && before.liveDevicesForImport(ips).isNotEmpty() &&
+            !ips.anyOn(before.network) && !ips.anyOn(before.inventoryNetwork)
+        ) {
+            append(" None of these addresses are in this Wi-Fi's range ($subnet). If the list is from another router, run a new audit to clear it.")
+        }
+    }
+}
+
+private fun isOtherMac(a: String?, b: String?): Boolean {
+    val x = com.lanaudit.app.model.IdentityMemory.mac(a)
+    val y = com.lanaudit.app.model.IdentityMemory.mac(b)
+    return x != null && y != null && x != y
+}
+
+/** The row a check on [target] may update: the same list, address and device, even if its MAC was learned meanwhile. */
+internal fun LanAuditUiState.rowForCheck(target: DeviceInfo, startedOn: Long): DeviceInfo? =
+    if (listRevision != startedOn) null else devices.firstOrNull { it.ip == target.ip && !isOtherMac(it.mac, target.mac) }
+
+internal const val LIST_CHANGED = "The device list changed during the check, so its result was not used. Please run it again."
+
+/**
+ * A device on the normal list with the details that are saved for it now. Audits also record the name and trust a
+ * device had at the time, and those must not come back after they were deleted.
+ */
+internal fun withSavedDetails(
+    device: DeviceInfo,
+    saved: Map<String, DeviceUserPrefs>,
+    shared: Set<String>,
+    network: NetworkContextInfo?
+): DeviceInfo {
+    val normMac = com.lanaudit.app.model.IdentityMemory.mac(device.mac)
+    val normalised = if (normMac != null && normMac in shared) {
+        val expectedId = DeviceClassifier.stableDeviceKey(device.ip, device.mac, shared)
+        if (device.id != expectedId) device.copy(id = expectedId, identityScope = null) else device
+    } else device
+    val isRecorded = normalised.customLabel.isNotBlank() || normalised.ownerLabel.isNotBlank() || normalised.locationRoom.isNotBlank() ||
+        normalised.userNotes.isNotBlank() || normalised.customIconKey != null || normalised.isFavorite || normalised.categoryManuallySet ||
+        normalised.checklist.any { it.checked } || normalised.trust != TrustClassification.UNKNOWN
+    if (isRecorded && normMac != null &&
+        com.lanaudit.app.model.IdentityMemory.lookupPrefs(normalised, saved, shared) == null
+    ) {
+        return DeviceClassifier.classifyAndEnrich(normalised, DeviceUserPrefs(), network)
+    }
+    return com.lanaudit.app.model.IdentityMemory.restoreEdits(normalised, saved, shared)
+}
+
+/** Synchronises the live gateway device's checklist with the profile-scoped router verification checks. */
+internal fun applyRouterChecklist(
+    devices: List<DeviceInfo>,
+    activeCheckedIds: Set<String>
+): List<DeviceInfo> = devices.map { device ->
+    if (!device.isGateway || device.checklist.isEmpty()) device
+    else device.copy(checklist = device.checklist.map { item -> item.copy(checked = item.id in activeCheckedIds) })
+}
+
+/** The network a new list of [importedIps] is from: the one the phone is on, unless the addresses are from elsewhere. */
+internal fun networkOfImport(current: NetworkContextInfo, importedIps: List<String>): NetworkContextInfo =
+    if (current.isWifiConnected && (current.subnetCidr == null || importedIps.anyOn(current))) current
+    else NetworkContextInfo(
+        subnetCidr = importedIps.firstOrNull()?.let { com.lanaudit.app.network.SubnetMath.toSubnetCidr(it, 24) },
+        ipv4Available = true,
+        transportLabel = "Not recorded",
+        isWifiConnected = true
+    )

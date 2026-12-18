@@ -161,7 +161,7 @@ object SubnetIpamEngine {
         val historicalOnlyCount = slots.count { it.state == IpSlotState.HISTORICAL_ONLY }
         val freeCount = slots.count { it.state == IpSlotState.FREE }
         val occupied = 254 - freeCount
-        val utilPct = ((occupied * 100.0) / 254.0).toInt().coerceIn(0, 100)
+        val utilPct = if (occupied == 0) 0 else kotlin.math.ceil((occupied * 100.0) / 254.0).toInt().coerceIn(1, 100)
 
         // Find largest contiguous FREE range for clean DHCP / static block planning
         var bestStart = -1

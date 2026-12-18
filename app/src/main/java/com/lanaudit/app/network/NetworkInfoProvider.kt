@@ -1,11 +1,13 @@
 package com.lanaudit.app.network
 
 import android.content.Context
+import android.location.LocationManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
 import android.os.Build
+import androidx.core.location.LocationManagerCompat
 import com.lanaudit.app.model.NetworkContextInfo
 import java.net.Inet4Address
 import java.net.Inet6Address
@@ -78,25 +80,27 @@ class NetworkInfoProvider(private val context: Context) {
             }
         }
 
-        // If device VPN is active, check underlying Wi-Fi network for gateway/local LAN IP
-        if (isVpn && (gatewayIp == null || localIp == null || !isWifi)) {
+        // If device VPN is active, ALWAYS prefer the underlying Wi-Fi/Ethernet network for LAN IP,
+        // prefix length, and gateway IP so local subnet discovery and IPAM scan the real LAN (not tun0 /32!).
+        if (isVpn) {
             @Suppress("DEPRECATION")
-            val wifiNet = cm.allNetworks.firstOrNull { net ->
-                cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+            val lanNet = cm.allNetworks.firstOrNull { net ->
+                val caps = cm.getNetworkCapabilities(net)
+                caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true ||
+                    caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true
             }
-            val wifiLp = wifiNet?.let { cm.getLinkProperties(it) }
-            if (wifiLp != null) {
-                if (localIp == null) {
-                    val v4 = wifiLp.linkAddresses.firstOrNull { it.address is Inet4Address && !it.address.isLoopbackAddress }
-                    if (v4 != null) {
-                        localIp = v4.address.hostAddress
-                        prefixLength = v4.prefixLength.coerceIn(16, 30)
-                        ipv4Available = true
-                    }
+            val lanLp = lanNet?.let { cm.getLinkProperties(it) }
+            if (lanLp != null) {
+                val v4 = lanLp.linkAddresses.firstOrNull { it.address is Inet4Address && !it.address.isLoopbackAddress }
+                if (v4 != null) {
+                    localIp = v4.address.hostAddress
+                    prefixLength = v4.prefixLength.coerceIn(16, 30)
+                    ipv4Available = true
                 }
-                if (gatewayIp == null) {
-                    gatewayIp = wifiLp.routes.firstOrNull { it.isDefaultRoute && it.gateway is Inet4Address }
-                        ?.gateway?.hostAddress
+                val lanGw = lanLp.routes.firstOrNull { it.isDefaultRoute && it.gateway is Inet4Address }
+                    ?.gateway?.hostAddress
+                if (lanGw != null) {
+                    gatewayIp = lanGw
                 }
             }
         }
@@ -139,6 +143,18 @@ class NetworkInfoProvider(private val context: Context) {
             android.content.pm.PackageManager.PERMISSION_GRANTED
         @Suppress("DEPRECATION")
         val fallbackInfo = if (permission && (isWifi || isVpn)) runCatching { wm?.connectionInfo }.getOrNull() else null
+        // Android 12+ strips SSID/BSSID from plain capabilities reads; WifiNameMonitor supplies them via FLAG_INCLUDE_LOCATION_INFO.
+        val monitored = if (permission) {
+            val handle = when {
+                isWifi && !isVpn -> activeNetwork?.networkHandle
+                else -> @Suppress("DEPRECATION") cm.allNetworks.firstOrNull { net ->
+                    cm.getNetworkCapabilities(net)?.let {
+                        it.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && !it.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                    } == true
+                }?.networkHandle
+            }
+            if (isWifi || isVpn) WifiNameMonitor.current(handle) else null
+        } else null
         val rawSsid = if (permission) listOf(wifiInfo, fallbackInfo).firstNotNullOfOrNull { info ->
             runCatching { info?.ssid }.getOrNull()?.takeIf { it.isNotBlank() && !it.equals("<unknown ssid>", true) && it != "\"\"" }
         } else null
@@ -146,6 +162,7 @@ class NetworkInfoProvider(private val context: Context) {
             ?.removePrefix("\"")
             ?.removeSuffix("\"")
             ?.takeIf { it.isNotBlank() && it != "<unknown ssid>" }
+            ?: monitored?.ssid
 
         val rawBssid = if (permission) listOf(wifiInfo, fallbackInfo).firstNotNullOfOrNull { info ->
             runCatching { info?.bssid }.getOrNull()?.takeUnless { it.isBlank() || it == "02:00:00:00:00:00" || it == "00:00:00:00:00:00" }
@@ -153,6 +170,7 @@ class NetworkInfoProvider(private val context: Context) {
         val cleanBssid = rawBssid
             ?.uppercase()
             ?.takeIf { it.isNotBlank() && it != "02:00:00:00:00:00" && it != "00:00:00:00:00:00" }
+            ?: monitored?.bssid
 
         val securityLabel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && wifiInfo != null) {
             mapWifiSecurityType(wifiInfo.currentSecurityType)
@@ -228,6 +246,13 @@ class NetworkInfoProvider(private val context: Context) {
             }
             null
         }.getOrNull()
+    }
+
+    companion object {
+        fun isSystemLocationEnabled(context: Context): Boolean {
+            val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return true
+            return runCatching { LocationManagerCompat.isLocationEnabled(lm) }.getOrDefault(true)
+        }
     }
 }
 

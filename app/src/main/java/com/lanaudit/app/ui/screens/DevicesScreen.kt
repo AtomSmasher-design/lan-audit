@@ -168,8 +168,8 @@ fun DevicesScreen(
         }
 
         val filtered = uiState.filteredDevices
-        val previous = remember(uiState.devices, uiState.history) {
-            com.lanaudit.app.model.InventoryNames.previous(uiState.devices, uiState.history)
+        val previous = remember(uiState.devices, uiState.history, uiState.listNetwork) {
+            com.lanaudit.app.model.InventoryNames.previous(uiState.devices, uiState.history, uiState.listNetwork)
         }
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
@@ -262,7 +262,7 @@ fun DevicesScreen(
                                 val time = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM,
                                     java.text.DateFormat.SHORT).format(java.util.Date(entry.lastSeen))
                                 Text("Last seen: $time", style = MaterialTheme.typography.bodySmall, color = AuditColors.TextSecondary)
-                                if (entry.ambiguous) Text("Identity unconfirmed: the same IP was seen without a MAC.",
+                                if (entry.ambiguous) Text("Identity unconfirmed: something is using the same IP, but there is no MAC to confirm what it is.",
                                     style = MaterialTheme.typography.bodySmall, color = AuditColors.TextSecondary)
                             }
                         }

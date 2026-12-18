@@ -61,9 +61,12 @@ fun RouterDashboardScreen(
     onToggleRouterCheck: (String, Boolean) -> Unit,
     onConfirmRouterIdentity: () -> Unit
 ) {
-    val net = uiState.network
+    // The router of the device list, so checks saved for one router never appear beside another network's details.
+    val net = uiState.listNetwork
+    val isRecorded = !uiState.isOnListNetwork && uiState.inventoryNetwork != null
+    val seenState = if (isRecorded) VerificationState.PREVIOUSLY_OBSERVED else VerificationState.CONFIRMED
     val gateway = uiState.gatewayDevice
-    val currentGatewayMatches = gateway != null && net.gatewayIp != null && gateway.ip == net.gatewayIp
+    val currentGatewayMatches = !isRecorded && gateway != null && net.gatewayIp != null && gateway.ip == net.gatewayIp
     val resolution = uiState.routerResolution
     val checkedSet = resolution.activeCheckedIds
     val templates = DeviceClassifier.routerChecklistTemplates
@@ -161,7 +164,11 @@ fun RouterDashboardScreen(
                             Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = AuditColors.Amber, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                text = "The stored gateway record does not match an active local gateway on this connection. Connect to your Wi-Fi network and run an audit to refresh observed router data.",
+                                text = when {
+                                    uiState.isViewingPastAudit -> "These are the router details from the past audit you opened, not from the network you are on now."
+                                    isRecorded -> "You are not on this router's network right now. These are the details from your last audit there. Connect to it and run an audit to refresh them."
+                                    else -> "The stored gateway record does not match an active local gateway on this connection. Connect to your Wi-Fi network and run an audit to refresh observed router data."
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = AuditColors.TextPrimary
                             )
@@ -184,28 +191,44 @@ fun RouterDashboardScreen(
                             Text("Gateway Information & Verification States", style = MaterialTheme.typography.titleMedium, color = AuditColors.TextPrimary)
                         }
 
-                        RouterAttrRow("Gateway IP", net.gatewayIp ?: gateway?.ip ?: "Unavailable", if (net.gatewayIp != null) VerificationState.CONFIRMED else VerificationState.PREVIOUSLY_OBSERVED)
-                        val reportedBrand = com.lanaudit.app.model.InventoryNames.clean(gateway?.ssdpInfo?.manufacturer)
-                        val brand = gateway?.let { com.lanaudit.app.model.DeviceNames.gatewayBrand(it) }
-                        RouterAttrRow("Router brand", brand ?: "Not identified", when {
-                            reportedBrand != null -> VerificationState.OBSERVED
-                            brand != null -> VerificationState.INFERRED
-                            else -> VerificationState.UNKNOWN
-                        })
-                        gateway?.let { com.lanaudit.app.model.DeviceNames.adapter(it) }?.let {
-                            RouterAttrRow("Adapter registration", it, VerificationState.INFERRED)
+                        RouterAttrRow("Gateway IP", net.gatewayIp ?: gateway?.ip ?: "Unavailable", if (net.gatewayIp != null) seenState else VerificationState.PREVIOUSLY_OBSERVED)
+                        val hardware = gateway?.let { com.lanaudit.app.model.InventoryNames.gatewayHardwareSummary(it) }
+                        val reportedMaker = hardware?.reportedManufacturer
+                        val inferredBrand = gateway?.let { com.lanaudit.app.model.DeviceNames.gatewayBrand(it) }
+                        RouterAttrRow(
+                            label = "Manufacturer",
+                            value = reportedMaker ?: inferredBrand ?: "Not identified",
+                            state = when {
+                                reportedMaker != null -> VerificationState.OBSERVED
+                                inferredBrand != null -> VerificationState.INFERRED
+                                else -> VerificationState.UNKNOWN
+                            }
+                        )
+                        RouterAttrRow(
+                            label = "Reported Model",
+                            value = hardware?.reportedModel ?: "Unknown (not reported — check router label/UI)",
+                            state = if (hardware?.hasObservedModel == true) VerificationState.OBSERVED else VerificationState.UNKNOWN
+                        )
+                        hardware?.reportedModelNumber?.let { modelNum ->
+                            RouterAttrRow("Model Number", modelNum, VerificationState.OBSERVED)
                         }
-                        RouterAttrRow("Model", gateway?.ssdpInfo?.modelName ?: gateway?.ssdpInfo?.friendlyName ?: "Unknown (check router label/UI)", if (gateway?.ssdpInfo?.modelName != null) VerificationState.OBSERVED else VerificationState.UNKNOWN)
+                        hardware?.adapterVendor?.let { adapter ->
+                            RouterAttrRow("Adapter Registration (MAC OUI)", "$adapter (adapter vendor only — does not confirm exact model)", VerificationState.INFERRED)
+                        }
+                        hardware?.friendlyName?.let { friendly ->
+                            RouterAttrRow("UPnP Friendly Name", "$friendly (advertised name, not hardware model)", VerificationState.OBSERVED)
+                        }
                         RouterAttrRow("Gateway MAC", gateway?.mac ?: "Unavailable in this inventory. Test MAC access on Home, then run a new scan.", if (gateway?.mac != null) VerificationState.OBSERVED else VerificationState.UNAVAILABLE)
                         RouterAttrRow("Hostname", gateway?.hostname?.takeIf { it != gateway.ip } ?: "Unavailable", if (!gateway?.hostname.isNullOrBlank() && gateway?.hostname != gateway?.ip) VerificationState.OBSERVED else VerificationState.UNAVAILABLE)
                         val title = gateway?.openPorts?.firstNotNullOfOrNull { it.httpTitle }
                         RouterAttrRow("HTTP Page Title", title ?: "Not observed", if (title != null) VerificationState.OBSERVED else VerificationState.UNAVAILABLE)
                         RouterAttrRow("UPnP / SSDP", gateway?.ssdpInfo?.serverHeader ?: if (gateway?.ssdpInfo != null) "Advertised" else "Not observed", if (gateway?.ssdpInfo != null) VerificationState.OBSERVED else VerificationState.UNKNOWN)
                         RouterAttrRow("Firmware Version", if ("gw_firmware" in checkedSet) "Reviewed manually by owner" else "Cannot be read by Android — verify in router UI", if ("gw_firmware" in checkedSet) VerificationState.USER_VERIFIED else VerificationState.UNKNOWN)
-                        RouterAttrRow("Wi-Fi Security", net.wifiSecurityLabel ?: "Unavailable (Android 12+ required)", if (net.wifiSecurityLabel != null) VerificationState.CONFIRMED else VerificationState.UNAVAILABLE)
-                        RouterAttrRow("Frequency / Band", net.wifiFrequencyMhz?.let { "$it MHz" } ?: "Unavailable", if (net.wifiFrequencyMhz != null) VerificationState.CONFIRMED else VerificationState.UNAVAILABLE)
-                        RouterAttrRow("DNS Servers", net.dnsServers.joinToString(", ").ifBlank { "Unavailable" }, if (net.dnsServers.isNotEmpty()) VerificationState.CONFIRMED else VerificationState.UNAVAILABLE)
-                        RouterAttrRow("IPv4 / IPv6", "IPv4: ${net.subnetCidr ?: "No"} • IPv6: ${if (net.ipv6Available) "Available (${net.ipv6Addresses.size})" else "Not observed"}", if (net.ipv4Available || net.ipv6Available) VerificationState.CONFIRMED else VerificationState.UNAVAILABLE)
+                        RouterAttrRow("Wi-Fi Network (SSID)", net.wifiSsid?.let { "$it (wireless network name — separate from router hardware)" } ?: "Unavailable", if (net.wifiSsid != null) seenState else VerificationState.UNAVAILABLE)
+                        RouterAttrRow("Wi-Fi Security", net.wifiSecurityLabel ?: "Unavailable (Android 12+ required)", if (net.wifiSecurityLabel != null) seenState else VerificationState.UNAVAILABLE)
+                        RouterAttrRow("Frequency / Band", net.wifiFrequencyMhz?.let { "$it MHz" } ?: "Unavailable", if (net.wifiFrequencyMhz != null) seenState else VerificationState.UNAVAILABLE)
+                        RouterAttrRow("DNS Servers", net.dnsServers.joinToString(", ").ifBlank { "Unavailable" }, if (net.dnsServers.isNotEmpty()) seenState else VerificationState.UNAVAILABLE)
+                        RouterAttrRow("IPv4 / IPv6", "IPv4: ${net.subnetCidr ?: "No"} • IPv6: ${if (net.ipv6Available) "Available (${net.ipv6Addresses.size})" else "Not observed"}", if (net.ipv4Available || net.ipv6Available) seenState else VerificationState.UNAVAILABLE)
                         val adminPorts = gateway?.openPorts?.joinToString(", ") {
                             val cert = if (it.tlsVerified == false) " [Unverified TLS]" else ""
                             "${it.port}/${it.serviceName}$cert"

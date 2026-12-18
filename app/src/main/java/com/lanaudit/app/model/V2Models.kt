@@ -321,9 +321,17 @@ data class AppPrivacySettings(
     val historyRetentionDays: Int = 90,
     val onlineDiagnosticsEnabled: Boolean = false,
     val masterBlockAllExternalChecks: Boolean = true,
+    /** Online manufacturer search. Null until the user has chosen. The master switch always wins. */
+    val manufacturerSearch: Boolean? = null,
     val incidentRecorderEnabled: Boolean = false,
     val accessibilityPrefs: AccessibilityPreferences = AccessibilityPreferences()
-)
+) {
+    val manufacturerSearchActive: Boolean get() = manufacturerSearch == true && !masterBlockAllExternalChecks
+}
+
+/** One online manufacturer answer. A null [maker] means the register has no public name for that prefix. */
+@Serializable
+data class OnlineMaker(val maker: String? = null, val checkedAtEpochMs: Long = 0L)
 
 enum class StorageHealthState {
     ENCRYPTED_KEYSTORE,

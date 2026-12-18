@@ -290,7 +290,7 @@ fun NetworkMapView(
                     val gwScreen = gwNode?.let { centre + it.position * scale } ?: centre
 
                     // Draw subtle logical range rings
-                    for (ringR in listOf(140f, 260f, 380f)) {
+                    for (ringR in listOf(195f, 325f, 455f)) {
                         drawCircle(
                             color = AuditColors.Border.copy(alpha = 0.35f),
                             radius = ringR * scale,
@@ -360,9 +360,10 @@ fun NetworkMapView(
                         drawContext.canvas.nativeCanvas.drawText(code, pos.x, pos.y + (glyphPaint.textSize * 0.34f), glyphPaint)
 
                         if (showAllLabels || isGw || isSelected || node.device.isFavorite) {
-                            labelPaint.textSize = (21f * scale.coerceIn(0.72f, 1.15f))
-                            val label = node.device.displayName.take(15)
-                            drawContext.canvas.nativeCanvas.drawText(label, pos.x, pos.y + radius + labelPaint.textSize + 2f, labelPaint)
+                            labelPaint.textSize = (20f * scale.coerceIn(0.72f, 1.15f))
+                            val raw = node.device.displayName
+                            val label = if (raw.length > 18) raw.take(17).trimEnd() + "…" else raw
+                            drawContext.canvas.nativeCanvas.drawText(label, pos.x, pos.y + radius + labelPaint.textSize + 4f, labelPaint)
                         }
                     }
                 }
@@ -444,7 +445,7 @@ private fun computeLogicalLayout(
     var index = 0
     var ring = 1
     while (index < others.size) {
-        val radius = 140f + (ring - 1) * 120f
+        val radius = 195f + (ring - 1) * 130f
         val capacity = (ring * 10).coerceAtMost(32)
         val countOnRing = minOf(capacity, others.size - index)
         val angleOffset = if (ring % 2 == 0) (PI / countOnRing) else 0.0

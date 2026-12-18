@@ -103,7 +103,9 @@ fun DiagnosticsScreen(
     modifier: Modifier = Modifier,
     onSaveIncidentFromFault: (String) -> Unit = {},
     onOpenIncidentRecorder: () -> Unit = {},
-    initialSubTab: Int = 0
+    onBeforeExternalLaunch: () -> Unit = {},
+    initialSubTab: Int = 0,
+    onSearchMakers: (List<String>) -> Unit = {}
 ) {
     var selectedSubTab by remember(initialSubTab) { mutableIntStateOf(initialSubTab) }
 
@@ -116,7 +118,7 @@ fun DiagnosticsScreen(
         SingleChoiceSegmentedButtonRow(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)
         ) {
-            listOf("Fault Finder", "Wi-Fi Lab", "Privacy", "Map").forEachIndexed { idx, label ->
+            listOf("Faults", "Wi-Fi Lab", "Privacy", "Map").forEachIndexed { idx, label ->
                 SegmentedButton(
                     selected = selectedSubTab == idx,
                     onClick = { selectedSubTab = idx },
@@ -152,7 +154,9 @@ fun DiagnosticsScreen(
                 onCancelGatewayLatency = onCancelGatewayLatency,
                 onRecordRoomSample = onRecordRoomSample,
                 onDeleteRoomSample = onDeleteRoomSample,
-                onOpenWifiHeatmap = onOpenWifiHeatmap
+                onOpenWifiHeatmap = onOpenWifiHeatmap,
+                onBeforeExternalLaunch = onBeforeExternalLaunch,
+                onSearchMakers = onSearchMakers
             )
             2 -> PrivacyDnsTab(
                 uiState = uiState,
@@ -390,8 +394,14 @@ private fun WifiDiagnosticsTab(
     onCancelGatewayLatency: () -> Unit,
     onRecordRoomSample: (String, String) -> Unit,
     onDeleteRoomSample: (String) -> Unit,
-    onOpenWifiHeatmap: () -> Unit
+    onOpenWifiHeatmap: () -> Unit,
+    onBeforeExternalLaunch: () -> Unit = {},
+    onSearchMakers: (List<String>) -> Unit = {}
 ) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val locationToggleOn = remember(hasLocationPermission, uiState.network.wifiSsid) {
+        com.lanaudit.app.network.NetworkInfoProvider.isSystemLocationEnabled(context)
+    }
     val w = uiState.wifiLiveMetrics
     var selectedPeriod by remember { mutableStateOf(GraphPeriod.FIVE_MIN) }
     var surveyName by remember { mutableStateOf("Home Signal Survey") }
@@ -414,7 +424,8 @@ private fun WifiDiagnosticsTab(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item(key = "nearby_wifi") {
-            NearbyWifiCard(hasLocationPermission, uiState.network.wifiBssid, onRequestLocationPermission)
+            NearbyWifiCard(hasLocationPermission, uiState.network.wifiBssid, onRequestLocationPermission, onBeforeExternalLaunch,
+                uiState.makerRevision, onSearchMakers)
         }
         // Wi-Fi Performance Lab Card
         item(key = "wifi_live") {
@@ -480,7 +491,12 @@ private fun WifiDiagnosticsTab(
                         }
                     }
 
-                    DiagRow("SSID / BSSID", "${w.ssid ?: "Unavailable (location permission)"}  •  ${w.bssid ?: "N/A"}")
+                    val ssidFallback = when {
+                        !hasLocationPermission -> "Unavailable (location permission)"
+                        !locationToggleOn -> "Unavailable (enable Location switch)"
+                        else -> "Not supplied by Android"
+                    }
+                    DiagRow("SSID / BSSID", "${w.ssid ?: ssidFallback}  •  ${w.bssid ?: "N/A"}")
                     DiagRow("Band / Channel", "${w.bandLabel} • Ch ${w.channel ?: "?"} (${w.frequencyMhz ?: 0} MHz)${w.channelWidthMhz?.let { " • ${it} MHz width" } ?: ""}")
                     DiagRow("Wi-Fi Generation", w.wifiStandardLabel)
                     DiagRow("Security Type", w.securityLabel ?: "Unavailable")
@@ -626,7 +642,7 @@ private fun PrivacyDnsTab(
     onOpenVpnCentre: () -> Unit
 ) {
     val net = uiState.network
-    val baseline = uiState.activeProfile?.baseline
+    val baseline = uiState.connectedProfile?.baseline
     var pendingDisclosureCheck by remember { mutableStateOf<String?>(null) }
 
     LazyColumn(
@@ -682,7 +698,7 @@ private fun PrivacyDnsTab(
                         val currDns = net.dnsServers.sorted().joinToString(", ").ifBlank { "None" }
                         val dnsChanged = baseline.dnsServers.isNotEmpty() && net.dnsServers.isNotEmpty() && baseDns != currDns
                         StatusPill(
-                            text = if (dnsChanged) "DNS differs from '${uiState.activeProfile?.name}' baseline" else "DNS matches trusted baseline",
+                            text = if (dnsChanged) "DNS differs from '${uiState.connectedProfile?.name}' baseline" else "DNS matches trusted baseline",
                             fg = if (dnsChanged) AuditColors.Amber else AuditColors.Emerald,
                             bg = if (dnsChanged) AuditColors.AmberMuted else AuditColors.EmeraldMuted
                         )
@@ -795,27 +811,34 @@ private fun PrivacyDnsTab(
 @Composable
 private fun RssiLineChart(samples: List<Int>, modifier: Modifier = Modifier) {
     Surface(modifier = modifier, shape = RoundedCornerShape(10.dp), color = AuditColors.Background) {
-        if (samples.size < 2) {
+        if (samples.isEmpty()) {
             Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("Waiting for at least 2 real Wi-Fi signal readings...", style = MaterialTheme.typography.bodySmall, color = AuditColors.TextMuted)
+                Text("Waiting for real Wi-Fi signal readings...", style = MaterialTheme.typography.bodySmall, color = AuditColors.TextMuted)
             }
         } else {
             Canvas(modifier = Modifier.fillMaxSize().padding(10.dp)) {
                 val minDbm = -95f
                 val maxDbm = -35f
-                val stepX = size.width / (samples.size - 1).coerceAtLeast(1)
                 for (ref in listOf(-50f, -70f, -85f)) {
                     val y = size.height * (1f - ((ref - minDbm) / (maxDbm - minDbm)).coerceIn(0f, 1f))
                     drawLine(AuditColors.Border.copy(alpha = 0.5f), Offset(0f, y), Offset(size.width, y), strokeWidth = 1f)
                 }
-                val path = Path()
-                samples.forEachIndexed { idx, rssi ->
-                    val x = idx * stepX
-                    val norm = ((rssi.toFloat() - minDbm) / (maxDbm - minDbm)).coerceIn(0f, 1f)
+                if (samples.size == 1) {
+                    val norm = ((samples[0].toFloat() - minDbm) / (maxDbm - minDbm)).coerceIn(0f, 1f)
                     val y = size.height * (1f - norm)
-                    if (idx == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                    drawCircle(AuditColors.Cyan.copy(alpha = 0.25f), radius = 14f, center = Offset(size.width / 2f, y))
+                    drawCircle(AuditColors.Cyan, radius = 6f, center = Offset(size.width / 2f, y))
+                } else {
+                    val stepX = size.width / (samples.size - 1).coerceAtLeast(1)
+                    val path = Path()
+                    samples.forEachIndexed { idx, rssi ->
+                        val x = idx * stepX
+                        val norm = ((rssi.toFloat() - minDbm) / (maxDbm - minDbm)).coerceIn(0f, 1f)
+                        val y = size.height * (1f - norm)
+                        if (idx == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                    }
+                    drawPath(path, color = AuditColors.Cyan, style = Stroke(width = 3f))
                 }
-                drawPath(path, color = AuditColors.Cyan, style = Stroke(width = 3f))
             }
         }
     }

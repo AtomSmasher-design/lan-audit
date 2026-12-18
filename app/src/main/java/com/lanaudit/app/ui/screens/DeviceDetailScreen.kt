@@ -173,8 +173,8 @@ fun DeviceDetailScreen(
                         Text("This manufacturer also makes other products. Confirm only if you recognise this camera.", style = MaterialTheme.typography.bodySmall)
                         OutlinedButton(onClick = { onUpdateCategory(DeviceCategory.CAMERA) }) { Text("Confirm as camera") }
                     }
-                    if (device.identityScope == null || com.lanaudit.app.model.IdentityMemory.mac(device.mac) == null) {
-                        Text("This name applies to this audit only. A network and device address are needed to remember it.", style = MaterialTheme.typography.bodySmall)
+                    if (com.lanaudit.app.model.IdentityMemory.mac(device.mac) == null) {
+                        Text("This name applies to this audit only. A device MAC address is needed to remember it across audits.", style = MaterialTheme.typography.bodySmall)
                     }
                 }
             }
@@ -228,15 +228,21 @@ fun DeviceDetailScreen(
                 SectionCard(title = "Identity & Observation History") {
                     DetailRow("IP Address", device.ip)
                     DetailRow("MAC Address", device.mac ?: "Unavailable in this inventory. Test MAC access on Home, then run a new scan.")
-                    DetailRow("Adapter manufacturer", com.lanaudit.app.model.DeviceNames.adapter(device) ?: "Not identifiable from this address")
+                    DetailRow("Manufacturer", com.lanaudit.app.model.DeviceNames.manufacturer(device))
+                    DetailRow("Adapter maker", com.lanaudit.app.model.DeviceNames.adapter(device) ?: "Not identifiable from this address")
+                    com.lanaudit.app.data.OuiDatabase.onlineAnswer(device.mac)?.let { answer ->
+                        DetailRow("Online MAC search", (answer.maker ?: "No public maker listed") +
+                            " (checked ${dateFmt.format(Date(answer.checkedAtEpochMs))})")
+                    }
                     device.hostname?.takeIf { it != device.ip }?.let { DetailRow("Hostname", it) }
                     device.netBiosName?.let { DetailRow("NetBIOS Name", it) }
                     if (device.mdnsNames.isNotEmpty()) DetailRow("mDNS Names", device.mdnsNames.joinToString(", "))
                     if (device.mdnsServices.isNotEmpty()) DetailRow("mDNS Services", device.mdnsServices.joinToString(", "))
                     device.ssdpInfo?.let { ssdp ->
-                        ssdp.friendlyName?.let { DetailRow("UPnP Name", it) }
-                        ssdp.manufacturer?.let { DetailRow("UPnP Vendor", it) }
-                        ssdp.modelName?.let { DetailRow("UPnP Model", it) }
+                        com.lanaudit.app.model.InventoryNames.reportedManufacturer(ssdp)?.let { DetailRow("Reported Manufacturer", it) }
+                        com.lanaudit.app.model.InventoryNames.reportedModel(ssdp)?.let { DetailRow("Reported Model", it) }
+                        com.lanaudit.app.model.InventoryNames.reportedModelNumber(ssdp)?.let { DetailRow("Model Number", it) }
+                        com.lanaudit.app.model.InventoryNames.reportedFriendlyName(ssdp)?.let { DetailRow("UPnP Friendly Name", it) }
                         ssdp.serverHeader?.let { DetailRow("SSDP Server", it) }
                     }
                     if (device.firstSeenEpochMs > 0L) DetailRow("First Observed", dateFmt.format(Date(device.firstSeenEpochMs)))

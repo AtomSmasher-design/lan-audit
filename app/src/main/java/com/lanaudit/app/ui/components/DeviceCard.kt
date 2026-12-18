@@ -148,10 +148,10 @@ fun DeviceCard(
             Spacer(Modifier.height(6.dp))
             Text(com.lanaudit.app.model.DeviceNames.reason(device),
                 style = MaterialTheme.typography.bodySmall, color = AuditColors.TextSecondary)
+            Spacer(Modifier.height(4.dp))
+            Text("Manufacturer: " + com.lanaudit.app.model.DeviceNames.manufacturer(device),
+                style = MaterialTheme.typography.bodySmall, color = AuditColors.TextPrimary)
             val metaBits = listOfNotNull(
-                com.lanaudit.app.model.DeviceNames.adapter(device)?.takeUnless {
-                    device.displayName.contains(it, true) || com.lanaudit.app.model.DeviceNames.reason(device).contains(it, true)
-                }?.let { "Adapter: $it" },
                 device.category.displayLabel.takeUnless { device.category == DeviceCategory.UNKNOWN || device.displayName == device.category.displayLabel },
                 device.ownerLabel.takeIf { it.isNotBlank() }?.let { "Owner: $it" },
                 device.locationRoom.takeIf { it.isNotBlank() }

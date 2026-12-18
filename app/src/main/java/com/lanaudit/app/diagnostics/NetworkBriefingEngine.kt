@@ -42,7 +42,11 @@ object NetworkBriefingEngine {
         val persistenceBlocked: Boolean,
         val memoryOnlyMode: Boolean,
         val routerVerificationNeedsReview: Boolean,
-        val nowEpochMs: Long = System.currentTimeMillis()
+        val nowEpochMs: Long = System.currentTimeMillis(),
+        /** The saved network the phone is on now. [activeProfile] belongs to the device list, which can be from elsewhere. */
+        val connectedProfile: NetworkProfile? = activeProfile,
+        /** The network the device list came from. */
+        val listNetwork: NetworkContextInfo = network
     )
 
     fun buildBriefing(inputs: Inputs): NetworkBriefingSummary {
@@ -120,7 +124,7 @@ object NetworkBriefingEngine {
         }
 
         // 5. Captive portal / unfamiliar Wi-Fi readiness prompt
-        if (inputs.network.isCaptivePortal || (inputs.network.isWifiConnected && inputs.activeProfile == null)) {
+        if (inputs.network.isCaptivePortal || (inputs.network.isWifiConnected && inputs.connectedProfile == null)) {
             items += NetworkBriefingItem(
                 id = "brief_travel",
                 priority = if (inputs.network.isCaptivePortal) BriefingPriority.ACTION_REQUIRED else BriefingPriority.WATCH,
@@ -261,7 +265,7 @@ object NetworkBriefingEngine {
                     id = "brief_clear_ipam",
                     priority = BriefingPriority.ALL_CLEAR,
                     title = "Subnet & IPAM Map Ready",
-                    summary = "${inputs.devices.size} live device(s) mapped on ${inputs.network.subnetCidr ?: "local subnet"}. Inspect free ranges and plan static reservations.",
+                    summary = "${inputs.devices.size} live device(s) mapped on ${inputs.listNetwork.subnetCidr ?: "local subnet"}. Inspect free ranges and plan static reservations.",
                     metricBadge = "IPAM",
                     destination = BriefingDestination.SUBNET_IPAM,
                     actionLabel = "Open IPAM"
@@ -280,8 +284,12 @@ object NetworkBriefingEngine {
             else -> "All Monitored Checks Clear"
         }
         val subheadline = buildString {
-            append(inputs.activeProfile?.name ?: inputs.network.wifiSsid ?: "Offline / Local Workspace")
-            if (inputs.network.subnetCidr != null) append(" • ${inputs.network.subnetCidr}")
+            append(
+                inputs.activeProfile?.name
+                    ?: inputs.listNetwork.wifiSsid
+                    ?: if (inputs.listNetwork.isWifiConnected) "Local Wi-Fi / LAN" else "Offline / Local Workspace"
+            )
+            if (inputs.listNetwork.subnetCidr != null) append(" • ${inputs.listNetwork.subnetCidr}")
             if (inputs.devices.isNotEmpty()) append(" • ${inputs.devices.size} observed")
         }
 

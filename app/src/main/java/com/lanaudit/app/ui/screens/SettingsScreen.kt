@@ -81,6 +81,7 @@ fun SettingsScreen(
     onStopMonitoring: () -> Unit,
     onUpdateMonitoringSettings: ((MonitoringSettings) -> MonitoringSettings) -> Unit,
     onUpdatePrivacySettings: ((AppPrivacySettings) -> AppPrivacySettings) -> Unit,
+    onSetManufacturerSearch: (Boolean) -> Unit,
     onLockNow: () -> Unit,
     onEnableMemoryOnlyMode: () -> Unit,
     onRetryEncryptedPersistence: () -> Unit,
@@ -300,10 +301,20 @@ fun SettingsScreen(
                         onUpdatePrivacySettings {
                             it.copy(
                                 masterBlockAllExternalChecks = v,
-                                onlineDiagnosticsEnabled = if (v) false else it.onlineDiagnosticsEnabled
+                                onlineDiagnosticsEnabled = if (v) false else it.onlineDiagnosticsEnabled,
+                                manufacturerSearch = if (v) false else it.manufacturerSearch
                             )
                         }
                     }
+                    ToggleRow("Search every MAC's manufacturer online", privacy.manufacturerSearchActive) { v ->
+                        onSetManufacturerSearch(v)
+                    }
+                    Text(
+                        "Automatic. Sends only the first 6 to 9 characters of each MAC to maclookup.app, never the full address (nearby Wi-Fi: missing makers only). " +
+                            "Saved answers: ${uiState.makerCount}.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AuditColors.TextMuted
+                    )
                     ToggleRow("Enable optional online diagnostics (off by default)", privacy.onlineDiagnosticsEnabled && !privacy.masterBlockAllExternalChecks) { v ->
                         onUpdatePrivacySettings {
                             it.copy(
@@ -361,7 +372,7 @@ fun SettingsScreen(
             // 5. About & OUI Attribution
             item(key = "about_oui") {
                 SettingsCard(title = "Offline Manufacturer Database & About", icon = Icons.Rounded.Info, iconTint = AuditColors.Cyan) {
-                    Text("LAN Audit v${BuildConfig.VERSION_NAME} (Personal Defensive Edition)", style = MaterialTheme.typography.titleSmall, color = AuditColors.TextPrimary)
+                    Text("LAN Audit v${BuildConfig.VERSION_NAME} (${if (BuildConfig.IS_PUBLIC_EDITION) "Public" else "Personal"} Edition)", style = MaterialTheme.typography.titleSmall, color = AuditColors.TextPrimary)
                     Spacer(Modifier.height(4.dp))
                     Text("OUI Source: ${ouiMeta.source}", style = MaterialTheme.typography.bodySmall, color = AuditColors.TextSecondary)
                     Text("Version: ${ouiMeta.version} (${ouiMeta.date}) • ${ouiMeta.entryCount} bundled prefixes", style = MaterialTheme.typography.bodySmall, color = AuditColors.TextSecondary)

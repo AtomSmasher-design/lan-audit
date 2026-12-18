@@ -1,16 +1,11 @@
 ---
-name: Beta bug report
-about: Report a reproducible LAN Audit issue
+name: Beta feedback
+about: Share an observation, a suggestion or a bug
 title: "[Beta] "
 ---
 
-Please remove all identifying network data and credentials. Do not attach backups, real QR codes or unredacted screenshots.
+What did you notice?
 
-- App version and Android version
-- Phone model
-- Connection type (direct / handset VPN / router VPN)
-- Shizuku (absent / unavailable / authorised)
-- Steps to reproduce
-- Expected result
-- Actual result
-- How often it happens
+If something went wrong, what did you expect instead? Steps to reproduce are welcome if you have them.
+
+Please remove network identifiers and credentials. Leave out backups, QR codes and unredacted screenshots.

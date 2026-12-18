@@ -41,34 +41,37 @@ class Identity499Test {
         assertEquals("Remembered",DeviceEvidence.confidence(later.copy(rememberedName=label)))
         assertEquals("Fresh",later.copy(rememberedName=label,hostname="Fresh").displayName)
     }
-    @Test fun noIpOrDifferentNetworkReuse() {
-        for (other in listOf(d.copy(mac=null),d.copy(mac="02:11:22:33:44:88"),
-            d.copy(identityScope=IdentityMemory.scope(gw.mac,"Guest",net)),
-            d.copy(identityScope=IdentityMemory.scope("00:11:22:33:44:66","Example",net)))) {
-            assertNotEquals(IdentityMemory.key(d),IdentityMemory.key(other))
-            assertNull(IdentityMemory.recall(other,IdentityMemory.names(other.identityScope,listOf(audit))))
+    @Test fun noIpOrDifferentMacReuse() {
+        for (other in listOf(d.copy(mac = null), d.copy(mac = "02:11:22:33:44:88"))) {
+            assertNotEquals(IdentityMemory.key(d), IdentityMemory.key(other))
+            assertNull(IdentityMemory.recall(other, IdentityMemory.names(other.identityScope, listOf(audit))))
         }
-        assertNotEquals(IdentityMemory.key(d.copy(mac=null)),IdentityMemory.key(d.copy(mac=null,firstSeenEpochMs=44)))
+        // Same MAC across different SSIDs MUST resolve to the same MAC ID key!
+        assertEquals(IdentityMemory.key(d), IdentityMemory.key(d.copy(identityScope = IdentityMemory.scope(gw.mac, "Guest", net))))
+        assertNotEquals(IdentityMemory.key(d.copy(mac = null)), IdentityMemory.key(d.copy(mac = null, firstSeenEpochMs = 44)))
     }
     @Test fun ambiguousHistory() {
-        val conflict = audit.copy(devices=listOf(gw,d.copy(hostname="Hall")))
-        assertTrue(IdentityMemory.names(scope,listOf(audit, conflict)).isEmpty())
-        assertNull(IdentityMemory.scope(null,"Example",net))
-        assertNull(IdentityMemory.scope(gw.mac,null,net))
+        val conflict = audit.copy(devices = listOf(gw, d.copy(hostname = "Hall")))
+        assertTrue(IdentityMemory.names(scope, listOf(audit, conflict)).isEmpty())
+        assertNull(IdentityMemory.scope(null, "Example", net))
+        // MAC-first scope succeeds even when SSID is null (Location off)
+        assertEquals(scope, IdentityMemory.scope(gw.mac, null, net))
         assertNull(IdentityMemory.mac("02:00:00:00:00:00"))
     }
     @Test fun scoresStayOnOneNetwork() {
-        val entries = listOf(audit.copy(wifiSsid="Other",securityScore=10), audit.copy(securityScore=88))
-        assertEquals(88,IdentityMemory.previousScore(scope,entries))
+        val otherGw = gw.copy(mac = "00:11:22:33:44:99")
+        val entries = listOf(audit.copy(devices = listOf(otherGw), securityScore = 10), audit.copy(securityScore = 88))
+        assertEquals(88, IdentityMemory.previousScore(scope, entries))
         assertNull(IdentityMemory.previousScore(null, entries))
     }
     @Test fun exactBaselineSelection() {
-        val baseline = NetworkBaseline(1,ssid="Example",gatewayMac=gw.mac,subnetCidr=net)
-        val home = NetworkProfile("a","Home",1,1,baseline)
-        val other = home.copy(id="b",baseline=baseline.copy(ssid="Other"))
-        assertEquals(home,IdentityMemory.matchingProfile(scope,listOf(other,home),"b"))
-        assertNull(IdentityMemory.matchingProfile(scope,listOf(other),"b"))
-        assertNull(IdentityMemory.matchingProfile(scope,listOf(home,home.copy(id="c")),null))
+        val baseline = NetworkBaseline(1, ssid = "Example", gatewayMac = gw.mac, subnetCidr = net)
+        val home = NetworkProfile("a", "Home", 1, 1, baseline)
+        val other = home.copy(id = "b", baseline = baseline.copy(gatewayMac = "00:11:22:33:44:99"))
+        assertEquals(home, IdentityMemory.matchingProfile(scope, listOf(other, home), "b"))
+        // A different physical router MAC must NOT match the current router's scope
+        assertNull(IdentityMemory.matchingProfile(scope, listOf(other), "b"))
+        assertNull(IdentityMemory.matchingProfile(scope, listOf(home, home.copy(id = "c")), null))
     }
     @Test fun manualChoiceWins() {
         val result = DeviceClassifier.classifyAndEnrich(d.copy(hostname="Camera"),DeviceUserPrefs(customLabel="Kitchen",categoryOverride=DeviceCategory.IOT))

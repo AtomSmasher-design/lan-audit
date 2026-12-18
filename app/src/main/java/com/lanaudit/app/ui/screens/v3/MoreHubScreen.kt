@@ -75,14 +75,14 @@ fun MoreHubScreen(
             )
         }
 
-        item(key = "sec_v492") { SectionHeading("Flagship Planning & Playbooks (v4.9.2)") }
+        item(key = "sec_v492") { SectionHeading("Flagship Planning & Playbooks") }
         item(key = "tile_ipam") {
             HubTile(
                 icon = Icons.Rounded.GridView,
                 tint = AuditColors.Cyan,
                 title = "Visual Subnet & IPAM Planner",
                 subtitle = "254-host /24 visual map, multi-MAC collision alerts, static reservations & CSV plan",
-                badge = uiState.subnetIpamReport?.let { "${it.utilisationPercent}% used" } ?: "/24 Map",
+                badge = uiState.subnetIpamReport?.let { "${it.liveCount} active • ${it.utilisationPercent}%" } ?: "/24 Map",
                 onClick = { onNavigate(SecondaryScreen.SubnetIpam) }
             )
         }

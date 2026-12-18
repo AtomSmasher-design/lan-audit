@@ -196,6 +196,8 @@ data class DeviceInfo(
     val ipHistory: List<String> = emptyList(),
     val macHistory: List<String> = emptyList(),
     val identityScope: String? = null,
+    /** True after a deep port probe, false after a standard one, null when unknown (older data). */
+    val deepProbed: Boolean? = null,
     val rememberedName: String? = null
 ) {
     val displayName: String get() = DeviceNames.name(this)
@@ -274,8 +276,24 @@ data class ScanHistoryEntry(
     val dnsServers: List<String> = emptyList(),
     val wifiSecurityLabel: String? = null,
     val vpnActive: Boolean = false,
+    val privateDnsMode: String? = null,
     val devices: List<DeviceInfo> = emptyList()
-)
+) {
+    /** Reconstructs this past audit's own network snapshot for exports, shares, and read-only viewing. */
+    fun toAuditNetworkContext(): NetworkContextInfo = NetworkContextInfo(
+        subnetCidr = subnetCidr.takeIf { it.isNotBlank() && it != "Local LAN" },
+        gatewayIp = gatewayIp ?: devices.firstOrNull { it.isGateway }?.ip,
+        wifiSsid = wifiSsid,
+        wifiSecurityLabel = wifiSecurityLabel,
+        rssiDbm = wifiRssiDbm,
+        dnsServers = dnsServers,
+        privateDnsMode = privateDnsMode ?: "Unknown",
+        vpnActive = vpnActive,
+        ipv4Available = true,
+        transportLabel = "Not recorded",
+        isWifiConnected = true
+    )
+}
 
 @Serializable
 data class DeviceUserPrefs(
@@ -344,7 +362,11 @@ data class PersistedAuditStore(
     val ipAllocations: List<IpAllocationNote> = emptyList(),
     val virtualFloorWalls: List<VirtualFloorWall> = emptyList(),
     val proposedApNodes: List<ProposedApNode> = emptyList(),
-    val playbookCompletedStepIds: Set<String> = emptySet()
+    val playbookCompletedStepIds: Set<String> = emptySet(),
+    // v4.9.14: answers from the online manufacturer search, keyed by MAC prefix (never a full address)
+    val manufacturerCache: Map<String, OnlineMaker> = emptyMap(),
+    // v4.9.17: normalised MAC addresses ever observed shared by 2+ IPs (always treated as MAC+IP per device)
+    val sharedMacs: Set<String> = emptySet()
 )
 
 enum class DeviceFilter(val label: String) {

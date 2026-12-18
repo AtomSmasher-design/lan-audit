@@ -9,9 +9,12 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.provider.DocumentsContract
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.view.WindowManager
 import androidx.activity.compose.setContent
+import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.biometric.BiometricManager
@@ -46,12 +49,14 @@ import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import com.lanaudit.app.data.SelectiveBackupOptions
+import com.lanaudit.app.export.openToReplace
+import com.lanaudit.app.export.replaceFileBytes
 import com.lanaudit.app.inventory.QrCodeEngine
+import com.lanaudit.app.network.ConnectionWatcher
 import com.lanaudit.app.security.AuthAvailability
 import com.lanaudit.app.security.LockErrorKind
 import com.lanaudit.app.shizuku.ShizukuArpBridge
 import com.lanaudit.app.ui.ExportKind
-import com.lanaudit.app.ui.GuestWifiExportPayload
 import com.lanaudit.app.ui.LanAuditNavApp
 import com.lanaudit.app.ui.LanAuditViewModel
 import com.lanaudit.app.ui.theme.AuditColors
@@ -59,6 +64,7 @@ import com.lanaudit.app.ui.theme.LanAuditTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.OutputStream
 
 class MainActivity : FragmentActivity() {
 
@@ -66,12 +72,8 @@ class MainActivity : FragmentActivity() {
     private var hasLocationPermission by mutableStateOf(false)
     private var promptActive = false
 
-    private var pendingExportKind: ExportKind? = null
-    private var pendingBackupPassphrase: CharArray? = null
-    private var pendingSelectiveBackupOptions: SelectiveBackupOptions = SelectiveBackupOptions()
-    private var pendingGuestWifiPayload: GuestWifiExportPayload? = null
-    private var pendingImageCallback: ((ByteArray) -> Unit)? = null
-    private var pendingImageIsQrScan: Boolean = false
+    private val pending get() = viewModel.pendingPicker
+    private val connectionWatcher by lazy { ConnectionWatcher(this) { viewModel.onConnectionChanged() } }
 
     private val locationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -90,15 +92,26 @@ class MainActivity : FragmentActivity() {
     private val createDocumentLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("*/*")
     ) { uri: Uri? ->
-        val kind = pendingExportKind
-        val pw = pendingBackupPassphrase
-        val opts = pendingSelectiveBackupOptions
-        val guest = pendingGuestWifiPayload
-        pendingExportKind = null
-        pendingBackupPassphrase = null
-        pendingSelectiveBackupOptions = SelectiveBackupOptions()
-        pendingGuestWifiPayload = null
+        val kind = pending.exportKind
+        val pw = pending.passphrase
+        val opts = pending.backupOptions
+        val guest = pending.guestWifi
+        pending.exportKind = null
+        pending.passphrase = null
+        pending.backupOptions = SelectiveBackupOptions()
+        pending.guestWifi = null
 
+        if (uri != null && kind == null) {
+            // Android closed the app while the save screen was open. Remove the empty new file, so it never passes for an
+            // export. An existing file that was chosen to be replaced still has its contents and is left alone.
+            lifecycleScope.launch(Dispatchers.IO) {
+                runCatching {
+                    if (!hasContents(uri)) DocumentsContract.deleteDocument(contentResolver, uri)
+                }
+            }
+            viewModel.showMessage("Nothing was saved. Android closed LAN Audit while the save screen was open, so please export again.")
+            return@registerForActivityResult
+        }
         if (uri == null || kind == null) {
             if (kind == ExportKind.ENCRYPTED_BACKUP) {
                 lifecycleScope.launch {
@@ -119,7 +132,7 @@ class MainActivity : FragmentActivity() {
             val backupPw = pw ?: CharArray(0)
             lifecycleScope.launch {
                 viewModel.deliverPortableEncryptedBackup(
-                    openOutput = { contentResolver.openOutputStream(uri) },
+                    openOutput = { openToReplace(uri) },
                     openReadBackInput = { runCatching { contentResolver.openInputStream(uri) }.getOrNull() },
                     passphrase = backupPw,
                     options = opts
@@ -129,16 +142,23 @@ class MainActivity : FragmentActivity() {
             return@registerForActivityResult
         }
         lifecycleScope.launch {
-            val result = runCatching {
-                contentResolver.openOutputStream(uri)?.use { stream ->
-                    viewModel.writeExportToStream(
-                        kind = kind,
-                        outputStream = stream,
-                        passphrase = pw,
-                        selectiveOptions = opts,
-                        guestWifiPayload = guest
-                    ).getOrThrow()
-                } ?: error("Unable to open chosen export location.")
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    replaceFileBytes(
+                        generate = {
+                            java.io.ByteArrayOutputStream().also { buf ->
+                                viewModel.writeExportToStream(
+                                    kind = kind,
+                                    outputStream = buf,
+                                    passphrase = pw,
+                                    selectiveOptions = opts,
+                                    guestWifiPayload = guest
+                                ).getOrThrow()
+                            }.toByteArray()
+                        },
+                        openOutput = { openToReplace(uri) }
+                    )
+                }
             }
             pw?.fill('\u0000')
             guest?.clear()
@@ -153,19 +173,25 @@ class MainActivity : FragmentActivity() {
     private val openBackupPreviewLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
-        val pw = pendingBackupPassphrase
-        pendingBackupPassphrase = null
+        val pw = pending.passphrase
+        pending.passphrase = null
         if (uri == null || pw == null) {
             pw?.fill('\u0000')
+            if (uri != null) viewModel.showMessage("Android closed LAN Audit while the file screen was open. Please choose the backup again.")
             return@registerForActivityResult
         }
         lifecycleScope.launch {
-            runCatching {
-                contentResolver.openInputStream(uri)?.use { stream ->
-                    viewModel.previewEncryptedBackupFromStream(stream, pw)
-                } ?: viewModel.showMessage("Unable to read selected backup file.")
-            }.onFailure {
-                viewModel.showMessage("Backup verification failed: ${it.message ?: "unable to read file"}")
+            val openErr = withContext(Dispatchers.IO) {
+                runCatching {
+                    val opened = contentResolver.openInputStream(uri)?.use { stream ->
+                        viewModel.previewEncryptedBackupFromStream(stream, pw)
+                        true
+                    } ?: false
+                    if (!opened) viewModel.showMessage("Unable to read selected backup file.")
+                }.exceptionOrNull()
+            }
+            if (openErr != null) {
+                viewModel.showMessage("Backup verification failed: ${openErr.message ?: "unable to read file"}")
             }
             pw.fill('\u0000')
         }
@@ -174,11 +200,15 @@ class MainActivity : FragmentActivity() {
     private val pickImageLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
-        val cb = pendingImageCallback
-        val isQr = pendingImageIsQrScan
-        pendingImageCallback = null
-        pendingImageIsQrScan = false
+        val cb = pending.onImage
+        val isQr = pending.imageIsQrScan
+        pending.onImage = null
+        pending.imageIsQrScan = false
         if (uri == null) return@registerForActivityResult
+        if (cb == null && !isQr) {
+            viewModel.showMessage("Android closed LAN Audit while the image screen was open. Please choose the image again.")
+            return@registerForActivityResult
+        }
 
         lifecycleScope.launch {
             val bytes = withContext(Dispatchers.IO) {
@@ -327,37 +357,32 @@ class MainActivity : FragmentActivity() {
                         onOpenShizuku = { launchShizukuApp() },
                         onShareSummary = { text -> shareTextSummary(text) },
                         onRequestExport = { kind ->
-                            pendingExportKind = kind
-                            pendingBackupPassphrase = null
-                            pendingGuestWifiPayload = null
-                            viewModel.markLaunchingExternalPicker()
-                            createDocumentLauncher.launch(viewModel.suggestedExportFilename(kind))
+                            pending.exportKind = kind
+                            pending.passphrase = null
+                            pending.guestWifi = null
+                            createDocumentLauncher.openScreen(viewModel.suggestedExportFilename(kind))
                         },
                         onRequestEncryptedBackupExport = { pw, opts ->
-                            pendingExportKind = ExportKind.ENCRYPTED_BACKUP
-                            pendingBackupPassphrase = pw
-                            pendingSelectiveBackupOptions = opts
-                            pendingGuestWifiPayload = null
-                            viewModel.markLaunchingExternalPicker()
-                            createDocumentLauncher.launch(viewModel.suggestedExportFilename(ExportKind.ENCRYPTED_BACKUP))
+                            pending.exportKind = ExportKind.ENCRYPTED_BACKUP
+                            pending.passphrase = pw
+                            pending.backupOptions = opts
+                            pending.guestWifi = null
+                            createDocumentLauncher.openScreen(viewModel.suggestedExportFilename(ExportKind.ENCRYPTED_BACKUP))
                         },
                         onRequestEncryptedBackupRestorePreview = { pw ->
-                            pendingBackupPassphrase = pw
-                            viewModel.markLaunchingExternalPicker()
-                            openBackupPreviewLauncher.launch(arrayOf("*/*"))
+                            pending.passphrase = pw
+                            openBackupPreviewLauncher.openScreen(arrayOf("*/*"))
                         },
                         onRequestGuestWifiPdfExport = { payload ->
-                            pendingExportKind = ExportKind.GUEST_WIFI_QR_PDF
-                            pendingGuestWifiPayload = payload
-                            pendingBackupPassphrase = null
-                            viewModel.markLaunchingExternalPicker()
-                            createDocumentLauncher.launch(viewModel.suggestedExportFilename(ExportKind.GUEST_WIFI_QR_PDF))
+                            pending.exportKind = ExportKind.GUEST_WIFI_QR_PDF
+                            pending.guestWifi = payload
+                            pending.passphrase = null
+                            createDocumentLauncher.openScreen(viewModel.suggestedExportFilename(ExportKind.GUEST_WIFI_QR_PDF))
                         },
                         onPickImageBytes = { callback ->
-                            pendingImageIsQrScan = false
-                            pendingImageCallback = callback
-                            viewModel.markLaunchingExternalPicker()
-                            pickImageLauncher.launch(arrayOf("image/*"))
+                            pending.imageIsQrScan = false
+                            pending.onImage = callback
+                            pickImageLauncher.openScreen(arrayOf("image/*"))
                         },
                         onScanQrFromCamera = {
                             viewModel.markLaunchingExternalPicker()
@@ -365,10 +390,9 @@ class MainActivity : FragmentActivity() {
                                 .onFailure { viewModel.showMessage("No camera application available; use Pick QR Photo or manual ID entry.") }
                         },
                         onScanQrFromImage = {
-                            pendingImageIsQrScan = true
-                            pendingImageCallback = null
-                            viewModel.markLaunchingExternalPicker()
-                            pickImageLauncher.launch(arrayOf("image/*"))
+                            pending.imageIsQrScan = true
+                            pending.onImage = null
+                            pickImageLauncher.openScreen(arrayOf("image/*"))
                         },
                         onOpenAndroidSettings = { action -> openAndroidSettingsAction(action) },
                         onStartMonitoringRequest = { startMonitoringWithPermissionCheck() }
@@ -381,15 +405,19 @@ class MainActivity : FragmentActivity() {
     override fun onStart() {
         super.onStart()
         viewModel.onActivityForegrounded(SystemClock.elapsedRealtime())
+        connectionWatcher.start()
     }
 
     override fun onResume() {
         super.onResume()
+        viewModel.onActivityResumed()
         hasLocationPermission = checkLocationPermission()
         viewModel.setLocationPermissionGranted(hasLocationPermission)
     }
 
     override fun onStop() {
+        connectionWatcher.stop()
+        com.lanaudit.app.network.WifiNameMonitor.pause(this)
         viewModel.onActivityBackgrounded(
             isChangingConfigurations = isChangingConfigurations,
             elapsedRealtimeMs = SystemClock.elapsedRealtime()
@@ -451,6 +479,34 @@ class MainActivity : FragmentActivity() {
             .setAllowedAuthenticators(authenticators)
             .build()
         prompt.authenticate(info)
+    }
+
+    private fun openToReplace(uri: Uri): OutputStream? = openToReplace(
+        emptied = { contentResolver.openOutputStream(uri, "wt") },
+        hasContents = { hasContents(uri) },
+        plain = { contentResolver.openOutputStream(uri) }
+    )
+
+    /** A file that can't be read counts as having contents, unless its storage app says that it is empty. */
+    private fun hasContents(uri: Uri): Boolean =
+        runCatching { contentResolver.openInputStream(uri)!!.use { it.read() != -1 } }.getOrElse {
+            val size = runCatching {
+                contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { row ->
+                    if (row.moveToFirst() && !row.isNull(0)) row.getLong(0) else null
+                }
+            }.getOrNull()
+            size != 0L
+        }
+
+    /** Opens an Android file or image screen. Some phones have none, for example after Files was removed or turned off. */
+    private fun <I> ActivityResultLauncher<I>.openScreen(input: I) {
+        try {
+            launch(input)
+            viewModel.markLaunchingExternalPicker()
+        } catch (_: ActivityNotFoundException) {
+            pending.wipe()
+            viewModel.showMessage("This phone has no app for choosing files. Turn on Files in Android's app settings, then try again.")
+        }
     }
 
     private fun openAndroidSettingsAction(action: String) {
@@ -524,6 +580,7 @@ class MainActivity : FragmentActivity() {
             putExtra(Intent.EXTRA_SUBJECT, "LAN Audit Summary")
             putExtra(Intent.EXTRA_TEXT, summary)
         }
-        startActivity(Intent.createChooser(intent, "Share LAN Audit Summary"))
+        runCatching { startActivity(Intent.createChooser(intent, "Share LAN Audit Summary")) }
+            .onFailure { viewModel.showMessage("Android could not open the share menu.") }
     }
 }

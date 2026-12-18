@@ -50,6 +50,12 @@ data class AppLockState(
  */
 object AppLockStateMachine {
 
+    const val EXTERNAL_SCREEN_GRACE_MS = 5 * 60_000L
+
+    /** Permission dialogs pause the activity without stopping it, so clear the exemption on resume. */
+    fun onResumed(current: AppLockState): AppLockState =
+        if (current.awaitingExternalActivityResult) current.copy(awaitingExternalActivityResult = false) else current
+
     fun syncSetting(
         current: AppLockState,
         lockEnabled: Boolean,
@@ -95,9 +101,10 @@ object AppLockStateMachine {
         nowMs: Long
     ): AppLockState {
         if (!current.lockEnabled) return current
-        // Screen rotation or launching Android's Storage Access Framework picker does not count as leaving the app
-        if (isChangingConfigurations || current.awaitingExternalActivityResult) {
-            return current
+        // Screen rotation does not count as leaving the app; external pickers get a bounded grace window.
+        if (isChangingConfigurations) return current
+        if (current.awaitingExternalActivityResult) {
+            return current.copy(backgroundedAtMs = nowMs)
         }
         val immediateLock = current.timeout == AutoLockTimeout.IMMEDIATE
         return current.copy(
@@ -114,7 +121,15 @@ object AppLockStateMachine {
             return current.copy(awaitingExternalActivityResult = false, backgroundedAtMs = null)
         }
         if (current.awaitingExternalActivityResult) {
-            return current.copy(awaitingExternalActivityResult = false)
+            // A picker/settings visit gets a bounded grace period, not an unlimited exemption.
+            val away = current.backgroundedAtMs?.let { (nowMs - it).coerceAtLeast(0L) } ?: 0L
+            val expired = away >= maxOf(current.timeout.durationMs, EXTERNAL_SCREEN_GRACE_MS)
+            return current.copy(
+                awaitingExternalActivityResult = false,
+                backgroundedAtMs = null,
+                isLocked = current.isLocked || expired,
+                statusMessage = if (expired) "Locked after inactivity." else current.statusMessage
+            )
         }
         val bgAt = current.backgroundedAtMs
         val elapsed = if (bgAt != null) (nowMs - bgAt).coerceAtLeast(0L) else 0L

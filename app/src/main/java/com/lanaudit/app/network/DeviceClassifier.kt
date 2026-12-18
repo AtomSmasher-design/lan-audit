@@ -126,7 +126,7 @@ object DeviceClassifier {
             raw.lastSeenEpochMs
         )
 
-        val mergedIps = (prefs.ipHistory + raw.ip).filter { it.isNotBlank() }.distinct().takeLast(12)
+        val mergedIps = com.lanaudit.app.model.IdentityMemory.recordIp(prefs.ipHistory, raw.ip)
         val mergedMacs = (prefs.macHistory + listOfNotNull(raw.mac)).filter { it.isNotBlank() }.distinct().takeLast(12)
 
         return raw.copy(
@@ -510,7 +510,12 @@ object DeviceClassifier {
         TrustClassification.RETIRED -> 4
     }
 
-    fun stableDeviceKey(ip: String, mac: String?): String {
-        return mac?.uppercase()?.takeIf { it.isNotBlank() } ?: ip
+    fun stableDeviceKey(ip: String, mac: String?, sharedMacs: Set<String> = emptySet()): String {
+        val norm = com.lanaudit.app.model.IdentityMemory.mac(mac)
+        return when {
+            norm == null -> ip
+            norm in sharedMacs -> "$norm@$ip"
+            else -> norm
+        }
     }
 }

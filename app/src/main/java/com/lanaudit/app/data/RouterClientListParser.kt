@@ -3,7 +3,9 @@ package com.lanaudit.app.data
 data class ImportedClientRecord(
     val ip: String,
     val mac: String? = null,
-    val hostname: String? = null
+    val hostname: String? = null,
+    /** The list gave this address to two different MACs, so neither its MAC nor its name can be relied on. */
+    val conflicting: Boolean = false
 )
 
 /**
@@ -27,48 +29,32 @@ object RouterClientListParser {
     fun parse(rawText: String): List<ImportedClientRecord> {
         if (rawText.isBlank()) return emptyList()
 
-        val byIp = linkedMapOf<String, ImportedClientRecord>()
-        val lines = rawText.lineSequence()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .toList()
-
-        for (line in lines) {
-            val ipMatch = ipv4Regex.find(line) ?: continue
-            val ip = ipMatch.value
-            if (!isPrivateIpv4(ip)) continue
-
-            val macMatch = macRegex.find(line)
-            val normalizedMac = macMatch?.value?.let { OuiDatabase.normalizeMac(it) }
-            val hostname = extractHostname(line, ip, macMatch?.value)
-
-            val existing = byIp[ip]
-            byIp[ip] = ImportedClientRecord(
-                ip = ip,
-                mac = normalizedMac ?: existing?.mac,
-                hostname = hostname ?: existing?.hostname
-            )
-        }
-
-        // Also support multi-line router blocks where IP and MAC appear on adjacent lines
-        if (byIp.values.all { it.mac == null } && lines.size >= 2) {
-            var pendingIp: String? = null
-            for (line in lines) {
-                val ip = ipv4Regex.find(line)?.value?.takeIf { isPrivateIpv4(it) }
-                val mac = macRegex.find(line)?.value?.let { OuiDatabase.normalizeMac(it) }
-                if (ip != null && mac == null) {
-                    pendingIp = ip
-                } else if (mac != null && ip == null && pendingIp != null) {
-                    val existing = byIp[pendingIp]
-                    if (existing != null && existing.mac == null) {
-                        byIp[pendingIp] = existing.copy(mac = mac)
-                    }
-                    pendingIp = null
-                }
+        // Every device is read in full first, on one line or with its MAC on a line below, and only then compared by address.
+        val found = mutableListOf<ImportedClientRecord>()
+        var waitingForMac = -1
+        for (line in rawText.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }) {
+            val ip = ipv4Regex.find(line)?.value
+            val rawMac = macRegex.find(line)?.value
+            val mac = rawMac?.let { OuiDatabase.normalizeMac(it) }
+            if (ip != null) {
+                waitingForMac = -1
+                if (!isPrivateIpv4(ip)) continue
+                found += ImportedClientRecord(ip, mac, extractHostname(line, ip, rawMac))
+                if (mac == null) waitingForMac = found.lastIndex
+            } else if (mac != null && waitingForMac >= 0) {
+                found[waitingForMac] = found[waitingForMac].copy(mac = mac)
+                waitingForMac = -1
             }
         }
+        return found.groupBy { it.ip }.map { (ip, rows) -> merge(ip, rows) }
+    }
 
-        return byIp.values.toList()
+    /** Rows for one address. Two MACs mean two devices, so neither is picked. A name listed with the MAC beats one without. */
+    private fun merge(ip: String, rows: List<ImportedClientRecord>): ImportedClientRecord {
+        val macs = rows.mapNotNull { it.mac }.distinct()
+        if (macs.size > 1) return ImportedClientRecord(ip, conflicting = true)
+        val name = rows.lastOrNull { it.mac != null && it.hostname != null } ?: rows.lastOrNull { it.hostname != null }
+        return ImportedClientRecord(ip, macs.firstOrNull(), name?.hostname)
     }
 
     private fun extractHostname(line: String, ip: String, rawMac: String?): String? {

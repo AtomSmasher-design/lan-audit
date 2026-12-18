@@ -20,7 +20,8 @@ data class MacLookup(
                 rows.containsKey(gateway) -> "Gateway MAC found"
                 else -> "Gateway MAC missing"
             }
-            return MacLookup(count = rows.size, gatewayAddress = gateway?.let { rows[it] }, message = "$path · Last check: ${rows.size} IPv4 entries with MACs. $detail.")
+            val unit = if (rows.size == 1) "IPv4 entry" else "IPv4 entries"
+            return MacLookup(count = rows.size, gatewayAddress = gateway?.let { rows[it] }, message = "$path · Last check: ${rows.size} $unit with MACs. $detail.")
         }
     }
 }

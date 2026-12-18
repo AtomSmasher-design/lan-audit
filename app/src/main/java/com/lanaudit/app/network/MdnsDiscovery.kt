@@ -10,7 +10,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.net.Inet4Address
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.Executor
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class MdnsHostResult(
     val ip: String,
@@ -48,7 +50,12 @@ class MdnsDiscovery(private val context: Context) {
             val namesByIp = ConcurrentHashMap<String, MutableSet<String>>()
             val servicesByIp = ConcurrentHashMap<String, MutableSet<String>>()
             val listeners = mutableListOf<NsdManager.DiscoveryListener>()
-            val executor = Executors.newSingleThreadExecutor()
+            // Android can deliver callbacks after the audit ends; a shut-down pool would reject them and crash.
+            val executor = Executor { it.run() }
+            val callbacks = ConcurrentHashMap.newKeySet<NsdManager.ServiceInfoCallback>()
+            val legacyQueue = ConcurrentLinkedQueue<NsdServiceInfo>()
+            val legacyBusy = AtomicBoolean(false)
+            val finished = AtomicBoolean(false)
             val seenServices = ConcurrentHashMap.newKeySet<String>()
 
             fun recordResult(info: NsdServiceInfo) {
@@ -69,34 +76,59 @@ class MdnsDiscovery(private val context: Context) {
                 }
             }
 
+            // Before Android 14 only one NsdManager.resolveService may run at a time, so queue them sequentially.
+            fun resolveNextLegacy() {
+                if (finished.get() || !legacyBusy.compareAndSet(false, true)) return
+                val next = legacyQueue.poll()
+                if (next == null) {
+                    legacyBusy.set(false)
+                    if (legacyQueue.isNotEmpty()) resolveNextLegacy()
+                    return
+                }
+                val started = runCatching {
+                    @Suppress("DEPRECATION")
+                    nsdManager.resolveService(
+                        next,
+                        object : NsdManager.ResolveListener {
+                            override fun onResolveFailed(si: NsdServiceInfo, errorCode: Int) {
+                                legacyBusy.set(false)
+                                resolveNextLegacy()
+                            }
+                            override fun onServiceResolved(resolved: NsdServiceInfo) {
+                                recordResult(resolved)
+                                legacyBusy.set(false)
+                                resolveNextLegacy()
+                            }
+                        }
+                    )
+                }.isSuccess
+                if (!started) {
+                    legacyBusy.set(false)
+                    resolveNextLegacy()
+                }
+            }
+
             fun resolveService(serviceInfo: NsdServiceInfo) {
+                if (finished.get()) return
                 val key = "${serviceInfo.serviceType}|${serviceInfo.serviceName}"
                 if (!seenServices.add(key)) return
 
-                runCatching {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    runCatching {
                         val callback = object : NsdManager.ServiceInfoCallback {
-                            override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) = Unit
-                            override fun onServiceUpdated(updated: NsdServiceInfo) {
-                                recordResult(updated)
-                                runCatching { nsdManager.unregisterServiceInfoCallback(this) }
+                            override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
+                                callbacks.remove(this)
                             }
+                            override fun onServiceUpdated(updated: NsdServiceInfo) = recordResult(updated)
                             override fun onServiceLost() = Unit
                             override fun onServiceInfoCallbackUnregistered() = Unit
                         }
                         nsdManager.registerServiceInfoCallback(serviceInfo, executor, callback)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        nsdManager.resolveService(
-                            serviceInfo,
-                            object : NsdManager.ResolveListener {
-                                override fun onResolveFailed(si: NsdServiceInfo, errorCode: Int) = Unit
-                                override fun onServiceResolved(resolved: NsdServiceInfo) {
-                                    recordResult(resolved)
-                                }
-                            }
-                        )
+                        callbacks.add(callback)
                     }
+                } else {
+                    legacyQueue.add(serviceInfo)
+                    resolveNextLegacy()
                 }
             }
 
@@ -126,7 +158,10 @@ class MdnsDiscovery(private val context: Context) {
                 for (listener in listeners) {
                     runCatching { nsdManager.stopServiceDiscovery(listener) }
                 }
-                executor.shutdownNow()
+                finished.set(true)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    callbacks.forEach { cb -> runCatching { nsdManager.unregisterServiceInfoCallback(cb) } }
+                }
                 runCatching {
                     if (multicastLock?.isHeld == true) multicastLock.release()
                 }

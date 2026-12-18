@@ -33,11 +33,32 @@ internal enum class WifiKind(val label: String) {
     OTHER("Check security in Android")
 }
 
-internal fun wifiKind(types: Set<Int>) = when (types) {
-    setOf(WifiInfo.SECURITY_TYPE_OPEN) -> WifiKind.OPEN
-    setOf(WifiInfo.SECURITY_TYPE_PSK) -> WifiKind.PSK
-    setOf(WifiInfo.SECURITY_TYPE_SAE), setOf(WifiInfo.SECURITY_TYPE_SAE, WifiInfo.SECURITY_TYPE_PSK) -> WifiKind.SAE
-    else -> WifiKind.OTHER
+internal fun wifiKind(types: Set<Int>): WifiKind {
+    if (types.isEmpty()) return WifiKind.OTHER
+    // Never downgrade OWE (Enhanced Open), Enterprise (EAP), WAPI, or WEP
+    if (WifiInfo.SECURITY_TYPE_OWE in types ||
+        WifiInfo.SECURITY_TYPE_EAP in types ||
+        WifiInfo.SECURITY_TYPE_EAP_WPA3_ENTERPRISE in types ||
+        WifiInfo.SECURITY_TYPE_EAP_WPA3_ENTERPRISE_192_BIT in types ||
+        WifiInfo.SECURITY_TYPE_WEP in types
+    ) return WifiKind.OTHER
+    return when {
+        WifiInfo.SECURITY_TYPE_SAE in types -> WifiKind.SAE
+        WifiInfo.SECURITY_TYPE_PSK in types -> WifiKind.PSK
+        types == setOf(WifiInfo.SECURITY_TYPE_OPEN) -> WifiKind.OPEN
+        else -> WifiKind.OTHER
+    }
+}
+
+internal fun wifiKindFromCapabilities(caps: String?): WifiKind {
+    if (caps.isNullOrBlank()) return WifiKind.OTHER
+    val u = caps.uppercase()
+    if ("EAP" in u || "OWE" in u || "WEP" in u || "WAPI" in u) return WifiKind.OTHER
+    return when {
+        "SAE" in u -> WifiKind.SAE
+        "PSK" in u -> WifiKind.PSK
+        else -> WifiKind.OPEN
+    }
 }
 
 internal fun exactName(raw: String?) = raw != null && raw.isNotBlank() &&
@@ -49,7 +70,7 @@ internal fun canSubmit(kind: WifiKind, key: String) = when (kind) {
     else -> key.length in 8..63 && key.all { it.code in 32..126 }
 }
 
-@RequiresApi(33)
+@RequiresApi(30)
 private fun saveIntent(context: Context, row: Radio, key: String): Intent {
     require(row.exact && !row.connected && canSubmit(row.kind, key))
     val intent = Intent(Settings.ACTION_WIFI_ADD_NETWORKS)
@@ -67,7 +88,12 @@ private fun saveIntent(context: Context, row: Radio, key: String): Intent {
 }
 
 @Composable
-internal fun WifiJoin(row: Radio?, close: () -> Unit, report: (String) -> Unit) {
+internal fun WifiJoin(
+    row: Radio?,
+    close: () -> Unit,
+    report: (String) -> Unit,
+    onBeforeExternalLaunch: () -> Unit = {}
+) {
     val context = LocalContext.current
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { response ->
         val result = if (Build.VERSION.SDK_INT >= 30)
@@ -83,10 +109,11 @@ internal fun WifiJoin(row: Radio?, close: () -> Unit, report: (String) -> Unit) 
     var key by remember(row) { mutableStateOf("") }
     var error by remember(row) { mutableStateOf<String?>(null) }
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { key = "" }
-    val direct = Build.VERSION.SDK_INT >= 33 && row.exact && !row.connected && row.kind != WifiKind.OTHER
+    val direct = Build.VERSION.SDK_INT >= 30 && row.exact && !row.connected && row.kind != WifiKind.OTHER
     val settings = {
         key = ""
         close()
+        onBeforeExternalLaunch()
         try {
             context.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS))
         } catch (_: RuntimeException) { report("Open Wi-Fi from your phone settings.") }
@@ -120,13 +147,14 @@ internal fun WifiJoin(row: Radio?, close: () -> Unit, report: (String) -> Unit) 
             }
         },
         confirmButton = {
-            if (direct && Build.VERSION.SDK_INT >= 33) {
+            if (direct && Build.VERSION.SDK_INT >= 30) {
                 Button(onClick = {
                     if (!canSubmit(row.kind, key)) {
                         error = "Use 8–63 printable ASCII characters or open Wi-Fi settings for other formats."
                     } else try {
                         val intent = saveIntent(context, row, key)
                         key = ""
+                        onBeforeExternalLaunch()
                         launcher.launch(intent)
                         close()
                     } catch (_: RuntimeException) {

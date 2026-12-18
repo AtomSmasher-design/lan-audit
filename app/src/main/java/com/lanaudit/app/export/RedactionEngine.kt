@@ -2,6 +2,7 @@ package com.lanaudit.app.export
 
 import com.lanaudit.app.model.BaselineComparisonResult
 import com.lanaudit.app.model.DeviceInfo
+import com.lanaudit.app.model.IdentityMemory
 import com.lanaudit.app.model.NetworkContextInfo
 import com.lanaudit.app.model.SecurityAssessment
 import com.lanaudit.app.model.SignalSurveyEntry
@@ -120,7 +121,7 @@ data class RedactedReportModel(
 /**
  * Deterministic collision-free pseudonym generator supporting 10,000+ hosts cleanly.
  */
-class PseudonymRegistry {
+class PseudonymRegistry(private val sharedMacs: Set<String> = emptySet()) {
     private val ipMap = linkedMapOf<String, String>()
     private val macMap = linkedMapOf<String, String>()
     private val deviceMap = linkedMapOf<String, String>()
@@ -155,7 +156,14 @@ class PseudonymRegistry {
     }
 
     fun pseudonymForDevice(device: DeviceInfo): String {
-        val stable = device.mac?.uppercase()?.takeIf { it.isNotBlank() } ?: device.id
+        // Two devices can share one MAC. Each keeps its own name, while their MAC column still shows it is the same.
+        // Placeholder MACs (e.g. 02:00:00:00:00:00) normalize to null so distinct hosts never collapse onto one label.
+        val mac = IdentityMemory.mac(device.mac)
+        val stable = when {
+            mac == null -> device.id.takeIf { it.isNotBlank() && !it.equals("02:00:00:00:00:00", ignoreCase = true) } ?: device.ip
+            mac in sharedMacs || device.id.equals("$mac@${device.ip}", ignoreCase = true) -> "$mac@${device.ip}"
+            else -> mac
+        }
         return deviceMap.getOrPut(stable) {
             val num = "%04d".format(deviceCounter++)
             if (device.isGateway) "Gateway-$num" else "Device-$num"
@@ -187,7 +195,8 @@ object RedactionEngine {
         surveys: List<SignalSurveyEntry> = emptyList(),
         generatedAtEpochMs: Long = System.currentTimeMillis()
     ): RedactedReportModel {
-        val reg = PseudonymRegistry()
+        val everyDevice = devices + comparison?.notCurrentlyVisible.orEmpty()
+        val reg = PseudonymRegistry(IdentityMemory.detectSharedMacs(everyDevice.map { it.ip to it.mac }))
 
         // Reserve consistent pseudonyms for gateway and local IP first
         val gwAlias = reg.pseudonymForIp(network.gatewayIp)

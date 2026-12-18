@@ -143,6 +143,23 @@ object ExportFormatter {
         }
     }
 
+    fun toRedactedSummary(model: RedactedReportModel): String = buildString {
+        appendLine("=== LAN Audit Summary (redacted) ===")
+        model.securityScore?.let { appendLine("Security Score: $it/100 (Coverage: ${model.coveragePercent ?: 0}%)") }
+        appendLine("Wi-Fi Security: ${model.network.wifiSecurityCategory}")
+        appendLine("Devices: ${model.devices.size}")
+        appendLine()
+        for (d in model.devices) {
+            val ports = d.openPortServices.joinToString(", ").ifBlank { "none seen" }
+            appendLine("${d.devicePseudonym} | ${d.categoryLabel} | ${d.trustLabel} | ${d.vendorClass} | Ports: $ports")
+        }
+        if (model.findings.isNotEmpty()) {
+            appendLine()
+            appendLine("Findings:")
+            for (f in model.findings) appendLine("- [${f.severityLabel}] ${f.genericTitle}")
+        }
+    }
+
     fun toSummaryReport(
         network: NetworkContextInfo,
         devices: List<DeviceInfo>,
@@ -171,7 +188,9 @@ object ExportFormatter {
             if (gateway != null) {
                 appendLine("--- Gateway / Router ---")
                 appendLine("IP: ${gateway.ip}")
-                appendLine("Vendor / Model: ${gateway.vendor ?: "Unknown"} ${gateway.ssdpInfo?.modelName ?: ""}".trim())
+                val gwHw = com.lanaudit.app.model.InventoryNames.gatewayHardwareSummary(gateway)
+                appendLine("Hardware: ${gwHw.headline}")
+                gwHw.reportedModelNumber?.let { appendLine("Model Number: $it") }
                 if (!gateway.mac.isNullOrBlank()) appendLine("MAC: ${gateway.mac}")
                 val gwPorts = gateway.openPorts.joinToString(", ") { "${it.port} (${it.serviceName})" }
                 appendLine("Open Ports: ${gwPorts.ifBlank { "None observed" }}")

@@ -51,8 +51,8 @@ fun PrivacyInfoScreen(
         ) {
             item {
                 PrivacySection(
-                    title = "1. Strictly Local, Offline-First Design",
-                    body = "LAN Audit contains zero advertising SDKs, zero analytics libraries, zero Crashlytics/telemetry, zero cloud accounts, and makes zero automatic outbound internet connections. All device discovery, OUI manufacturer matching, baseline comparison, security scoring, and PDF/CSV report generation execute locally on your device."
+                    title = "1. Offline-First Design",
+                    body = "LAN Audit contains zero advertising SDKs, zero analytics libraries, zero Crashlytics/telemetry, and zero cloud accounts. Device discovery, baseline comparison, security scoring, and PDF/CSV report generation run on your device.\n• Reverse DNS: During an audit, local IP addresses are looked up through the DNS server your phone uses.\n• Manufacturer search: Only while it is switched on in Settings, the first 6 to 9 characters of each new MAC address are sent to maclookup.app over HTTPS to find its maker. That service also sees your internet address. Full MAC addresses, IP addresses on your network, device names and Wi-Fi names are never sent. The built-in manufacturer list works without it."
                 )
             }
             item {
@@ -70,7 +70,7 @@ fun PrivacyInfoScreen(
             item {
                 PrivacySection(
                     title = "4. Permissions & Optional Features",
-                    body = "• Network & Wi-Fi state: Required to read local subnet, gateway, DNS, and run local LAN discovery.\n• Location (Optional): Required by Android only if you choose to view Wi-Fi SSID/BSSID or nearby channel congestion.\n• Notifications & Foreground Service (Optional): Used only if you explicitly start local passive network change monitoring.\n• Shizuku (Optional): Used solely to read local neighbour table entries (ip neigh) for MAC + offline OUI lookup on Android 10+.\n• Optional Online Diagnostics (Disabled by default): Requires opting in under Settings and confirming a pre-flight disclosure before contacting any external endpoint."
+                    body = "• Network & Wi-Fi state: Required to read local subnet, gateway, DNS, and run local LAN discovery.\n• Location (Optional): Required by Android only if you choose to view Wi-Fi SSID/BSSID or nearby channel congestion.\n• Notifications & Foreground Service (Optional): Used only if you explicitly start local passive network change monitoring.\n• Shizuku (Optional): Used solely to read local neighbour table entries (ip neigh) for MAC addresses on Android 10+.\n• Optional Online Diagnostics (Disabled by default): Requires opting in under Settings and confirming a pre-flight disclosure before contacting any external endpoint."
                 )
             }
             item { Spacer(Modifier.height(24.dp)) }

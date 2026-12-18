@@ -131,9 +131,9 @@ class NetworkScannerEngine(
         val knownNames = if (scope != null) InventoryNames.importedNames(
             existingImported.filter { it.identityScope == scope }
         ) else emptyMap()
-        val duplicateMacs = arpMap.values.mapNotNull { IdentityMemory.mac(it.mac) }
-            .groupingBy { it }.eachCount().filterValues { it > 1 }.keys
         val discoveredIps = sourcesByIp.keys.toList()
+        val currentSharedMacs = IdentityMemory.detectSharedMacs(discoveredIps.map { ip -> ip to arpMap[ip]?.mac })
+        val sharedMacs = IdentityMemory.allSharedMacs(store.sharedMacs, store.devicePrefs, currentSharedMacs)
         val now = System.currentTimeMillis()
 
         onProgress(
@@ -162,8 +162,10 @@ class NetworkScannerEngine(
                         val isLocal = ip == localIp
                         val arp = arpMap[ip]
                         val mac = arp?.mac
-                        val deviceScope = scope.takeUnless { IdentityMemory.mac(mac)?.let { it in duplicateMacs } == true }
-                        val savedName = IdentityMemory.mac(mac)?.takeIf { deviceScope != null }?.let { knownNames[it] }
+                        val normMac = IdentityMemory.mac(mac)
+                        val isSharedMac = normMac != null && normMac in sharedMacs
+                        val deviceScope = scope.takeUnless { isSharedMac }
+                        val savedName = normMac?.takeIf { deviceScope != null }?.let { knownNames[it] }
                         if (savedName != null) addSource(ip, "Imported")
                         val mdns = mdnsMap[ip]
                         val ssdp = ssdpMap[ip]
@@ -183,7 +185,9 @@ class NetworkScannerEngine(
                         }
 
                         val ouiHint = OuiDatabase.lookup(mac)
-                        val shouldFetchBanners = deepScan || isGateway || ouiHint?.cameraBrandHint != null
+                        // Always fetch lightweight read-only HTTP title/brand & SSH banners for open ports
+                        // so extenders, NAS units, Raspberry Pis, printers, and web devices identify on standard scans too.
+                        val shouldFetchBanners = true
 
                         val openPorts = if (isLocal) {
                             emptyList()
@@ -210,7 +214,7 @@ class NetworkScannerEngine(
                             false
                         }
 
-                        val stableId = DeviceClassifier.stableDeviceKey(ip, mac)
+                        val stableId = DeviceClassifier.stableDeviceKey(ip, mac, sharedMacs)
 
 
                         val rawDevice = DeviceInfo(
@@ -218,13 +222,16 @@ class NetworkScannerEngine(
                             identityScope = deviceScope,
                             ip = ip,
                             mac = mac,
-                            vendor = ouiHint?.vendor ?: ssdp?.manufacturer,
+                            // This phone's own maker comes from Android, because its Wi-Fi address is normally private.
+                            vendor = android.os.Build.MANUFACTURER?.takeIf { isLocal && it.isNotBlank() }
+                                ?.replaceFirstChar { it.uppercase() } ?: ouiHint?.vendor ?: ssdp?.manufacturer,
                             hostname = rdns,
                             netBiosName = netbios,
                             mdnsNames = mdns?.names?.toList().orEmpty(),
                             mdnsServices = mdns?.services?.toList().orEmpty(),
                             ssdpInfo = ssdp,
                             openPorts = openPorts,
+                            deepProbed = deepScan,
                             rtspProbe = rtspProbe,
                             onvifDetected = onvifDetected,
                             isGateway = isGateway,
@@ -236,8 +243,8 @@ class NetworkScannerEngine(
                         )
 
                         val classified = DeviceClassifier.classifyAndEnrich(
-                            raw = rawDevice.copy(rememberedName = IdentityMemory.recall(rawDevice, remembered)),
-                            prefs = lookupPrefs(store, rawDevice),
+                            raw = rawDevice.copy(rememberedName = if (isSharedMac) null else IdentityMemory.recall(rawDevice, remembered)),
+                            prefs = lookupPrefs(store, rawDevice, sharedMacs),
                             networkContext = network
                         )
 
@@ -260,8 +267,7 @@ class NetworkScannerEngine(
 
         // Verify the network did not switch mid-scan
         val postScanNet = networkInfoProvider.getCurrentNetworkInfo()
-        val networkChanged = postScanNet.subnetCidr != network.subnetCidr ||
-            postScanNet.gatewayIp != network.gatewayIp || postScanNet.wifiSsid != network.wifiSsid
+        val networkChanged = hasNetworkChanged(network, postScanNet)
 
         val sorted = DeviceClassifier.sortDevices(devices)
         onProgress(ScanProgress(false, deepScan, "Audit complete", 1f, sorted.size))
@@ -289,6 +295,7 @@ class NetworkScannerEngine(
 
         val updated = device.copy(
             openPorts = openPorts,
+            deepProbed = true,
             rtspProbe = rtspProbe,
             onvifDetected = onvif || device.onvifDetected,
             lastSeenEpochMs = System.currentTimeMillis()
@@ -319,6 +326,29 @@ class NetworkScannerEngine(
         val byIp = existingDevices.associateBy { it.ip }.toMutableMap()
         val now = System.currentTimeMillis()
 
+        // First compute merged IP -> MAC pairs so newly shared MACs are detected across existing + imported entries.
+        val plannedMacByIp = byIp.mapValues { it.value.mac }.toMutableMap()
+        for (rec in importedRecords) {
+            val current = byIp[rec.ip]
+            if (current?.mac != null && rec.mac != null &&
+                InventoryNames.key(current.mac) != InventoryNames.key(rec.mac)) continue
+            plannedMacByIp[rec.ip] = current?.mac ?: rec.mac
+        }
+        val currentShared = IdentityMemory.detectSharedMacs(plannedMacByIp.entries.map { it.key to it.value })
+        val sharedMacs = IdentityMemory.allSharedMacs(store.sharedMacs, store.devicePrefs, currentShared)
+
+        // Re-key any existing device whose MAC is now known to be shared so every IP is treated independently.
+        for ((ip, existing) in byIp.toMap()) {
+            val norm = IdentityMemory.mac(existing.mac) ?: continue
+            if (norm in sharedMacs) {
+                val expectedId = DeviceClassifier.stableDeviceKey(ip, existing.mac, sharedMacs)
+                if (existing.id != expectedId) {
+                    val rekeyed = existing.copy(id = expectedId, identityScope = null, rememberedName = null)
+                    byIp[ip] = DeviceClassifier.classifyAndEnrich(rekeyed, lookupPrefs(store, rekeyed, sharedMacs), network)
+                }
+            }
+        }
+
         for (rec in importedRecords) {
             val current = byIp[rec.ip]
             if (current?.mac != null && rec.mac != null &&
@@ -326,8 +356,8 @@ class NetworkScannerEngine(
             val mergedMac = current?.mac ?: rec.mac
             val mergedHost = InventoryNames.clean(rec.hostname) ?: InventoryNames.clean(current?.hostname)
             val sources = ((current?.discoverySources ?: emptyList()) + "Imported").distinct().sorted()
-            val stableId = DeviceClassifier.stableDeviceKey(rec.ip, mergedMac)
-
+            val stableId = DeviceClassifier.stableDeviceKey(rec.ip, mergedMac, sharedMacs)
+            val isShared = IdentityMemory.mac(mergedMac)?.let { it in sharedMacs } == true
 
             val raw = (current ?: DeviceInfo(
                 id = stableId,
@@ -339,14 +369,14 @@ class NetworkScannerEngine(
             )).copy(
                 id = stableId,
                 mac = mergedMac,
-                identityScope = current?.identityScope ?: scope,
+                identityScope = if (isShared) null else (current?.identityScope ?: scope),
                 rememberedName = null,
                 hostname = mergedHost,
                 discoverySources = sources,
                 lastSeenEpochMs = now
             )
 
-            byIp[rec.ip] = DeviceClassifier.classifyAndEnrich(raw, lookupPrefs(store, raw), network)
+            byIp[rec.ip] = DeviceClassifier.classifyAndEnrich(raw, lookupPrefs(store, raw, sharedMacs), network)
         }
 
         return DeviceClassifier.sortDevices(byIp.values.toList())
@@ -361,6 +391,25 @@ class NetworkScannerEngine(
         return false
     }
 
-    private fun lookupPrefs(store: PersistedAuditStore, device: DeviceInfo): DeviceUserPrefs =
-        store.devicePrefs[IdentityMemory.key(device)] ?: DeviceUserPrefs()
+    private fun lookupPrefs(
+        store: PersistedAuditStore,
+        device: DeviceInfo,
+        sharedMacs: Set<String> = store.sharedMacs
+    ): DeviceUserPrefs =
+        IdentityMemory.lookupPrefs(device, store.devicePrefs, sharedMacs) ?: DeviceUserPrefs()
+
+    companion object {
+        /**
+         * Returns true when the local network changed between scan start and scan end.
+         * A Wi-Fi SSID going from null to a name, or a name to null, is not a network change;
+         * SSIDs are only compared when both are known. Subnet and gateway changes always count.
+         */
+        fun hasNetworkChanged(before: NetworkContextInfo, after: NetworkContextInfo): Boolean {
+            if (after.subnetCidr != before.subnetCidr) return true
+            if (after.gatewayIp != before.gatewayIp) return true
+            val beforeSsid = before.wifiSsid?.takeIf { it.isNotBlank() }
+            val afterSsid = after.wifiSsid?.takeIf { it.isNotBlank() }
+            return beforeSsid != null && afterSsid != null && beforeSsid != afterSsid
+        }
+    }
 }

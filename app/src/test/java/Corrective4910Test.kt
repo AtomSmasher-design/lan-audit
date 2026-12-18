@@ -25,14 +25,17 @@ class Corrective4910Test {
         assertFalse(DeviceNames.possibleCamera(camera.copy(category=DeviceCategory.CAMERA)))
         assertFalse(DeviceNames.possibleCamera(camera.copy(isGateway=true)))
     }
-    @Test fun restoreNameAfterRestartAndKeepScopesSeparate() {
-        val saved = mapOf(IdentityMemory.key(device) to DeviceUserPrefs(customLabel="Work PC",categoryOverride=DeviceCategory.LAPTOP))
-        val restored = IdentityMemory.restoreEdits(device.copy(ip="192.168.1.22"),saved)
-        assertEquals("Work PC",restored.displayName)
-        assertEquals(DeviceCategory.LAPTOP,restored.category)
-        assertEquals(TrustClassification.UNKNOWN,restored.trust)
-        assertEquals("",IdentityMemory.restoreEdits(device.copy(identityScope="other"),saved).customLabel)
-        assertEquals("",IdentityMemory.restoreEdits(device.copy(mac=null),saved).customLabel)
+    @Test fun restoreNameAfterRestartByMacRegardlessOfScope() {
+        val saved = mapOf(IdentityMemory.key(device) to DeviceUserPrefs(customLabel = "Work PC", categoryOverride = DeviceCategory.LAPTOP))
+        val restored = IdentityMemory.restoreEdits(device.copy(ip = "192.168.1.22"), saved)
+        assertEquals("Work PC", restored.displayName)
+        assertEquals(DeviceCategory.LAPTOP, restored.category)
+        assertEquals(TrustClassification.UNKNOWN, restored.trust)
+        // Same MAC ID restores even when scope/SSID changes or is null
+        assertEquals("Work PC", IdentityMemory.restoreEdits(device.copy(identityScope = "other"), saved).customLabel)
+        assertEquals("Work PC", IdentityMemory.restoreEdits(device.copy(identityScope = null), saved).customLabel)
+        // Missing MAC does not inherit
+        assertEquals("", IdentityMemory.restoreEdits(device.copy(mac = null), saved).customLabel)
     }
     @Test fun routerBrandFallbackIsLabelOnly() {
         val g = device.copy(isGateway=true,mac=null,hostname="hirouter.net")

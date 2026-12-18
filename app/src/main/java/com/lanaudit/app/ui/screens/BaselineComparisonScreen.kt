@@ -13,7 +13,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -151,14 +151,17 @@ fun BaselineComparisonScreen(
                         Spacer(Modifier.height(6.dp))
                         OutlinedButton(
                             onClick = { showReplaceConfirm = true },
-                            enabled = uiState.devices.isNotEmpty(),
+                            enabled = uiState.canSaveBaseline,
                             modifier = Modifier.fillMaxWidth(),
                             border = BorderStroke(1.dp, AuditColors.Emerald.copy(alpha = 0.5f)),
                             shape = RoundedCornerShape(10.dp)
                         ) {
                             Icon(Icons.Rounded.Refresh, contentDescription = null, tint = AuditColors.Emerald, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Replace Baseline With Current Audit", color = AuditColors.Emerald)
+                            Text(
+                                if (uiState.devices.isNotEmpty() && !uiState.canSaveBaseline) "Run Live Audit To Replace Baseline" else "Replace Baseline With Current Audit",
+                                color = AuditColors.Emerald
+                            )
                         }
                     }
                 }
@@ -197,7 +200,10 @@ fun BaselineComparisonScreen(
                     item(key = "ambig_header") {
                         Text("Ambiguous Device Matches — Manual Resolution", style = MaterialTheme.typography.titleMedium, color = AuditColors.Amber)
                     }
-                    items(comp.ambiguousMatches, key = { it.candidateId }) { cand ->
+                    itemsIndexed(
+                        comp.ambiguousMatches,
+                        key = { idx, cand -> "ambig_${idx}_${cand.candidateId}_${cand.currentDevice.ip}_${cand.baselineDevice.ip}" }
+                    ) { _, cand ->
                         Card(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(14.dp),
@@ -212,7 +218,7 @@ fun BaselineComparisonScreen(
                                 )
                                 Text(cand.reason, style = MaterialTheme.typography.bodySmall, color = AuditColors.TextSecondary)
                                 Button(
-                                    onClick = { onResolveAmbiguous(cand.currentDevice.id, cand.baselineDevice.id) },
+                                    onClick = { onResolveAmbiguous("${cand.currentDevice.id}|${cand.currentDevice.ip}", "${cand.baselineDevice.id}|${cand.baselineDevice.ip}") },
                                     colors = ButtonDefaults.buttonColors(containerColor = AuditColors.CyanMuted, contentColor = AuditColors.Cyan),
                                     shape = RoundedCornerShape(10.dp)
                                 ) {
@@ -233,7 +239,10 @@ fun BaselineComparisonScreen(
                             Text("Unfamiliar devices are not necessarily malicious; they may be guests, new devices, or rotated private MAC addresses.", style = MaterialTheme.typography.bodySmall, color = AuditColors.TextMuted)
                         }
                     }
-                    items(comp.newlyObserved, key = { "new_${it.id}_${it.ip}" }) { dev ->
+                    itemsIndexed(
+                        comp.newlyObserved,
+                        key = { idx, dev -> "new_${idx}_${dev.id}_${dev.ip}" }
+                    ) { _, dev ->
                         Card(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(12.dp),
@@ -262,7 +271,10 @@ fun BaselineComparisonScreen(
                     item(key = "dev_changes_header") {
                         Text("Changed Attributes on Matched Devices (${comp.deviceChanges.size})", style = MaterialTheme.typography.titleMedium, color = AuditColors.TextPrimary)
                     }
-                    items(comp.deviceChanges, key = { "chg_${it.deviceKey}" }) { ch ->
+                    itemsIndexed(
+                        comp.deviceChanges,
+                        key = { idx, ch -> "chg_${idx}_${ch.deviceKey}_${ch.currentDevice.ip}_${ch.baselineDevice.ip}" }
+                    ) { _, ch ->
                         Card(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(12.dp),
@@ -290,7 +302,10 @@ fun BaselineComparisonScreen(
                             Text("Not seeing a device in a single audit does not confirm it is offline or removed.", style = MaterialTheme.typography.bodySmall, color = AuditColors.TextMuted)
                         }
                     }
-                    items(comp.notCurrentlyVisible, key = { "miss_${it.id}_${it.ip}" }) { dev ->
+                    itemsIndexed(
+                        comp.notCurrentlyVisible,
+                        key = { idx, dev -> "miss_${idx}_${dev.id}_${dev.ip}" }
+                    ) { _, dev ->
                         Surface(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(10.dp),

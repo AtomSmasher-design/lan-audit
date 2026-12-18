@@ -10,6 +10,7 @@ import com.lanaudit.app.model.NetworkBaseline
 import com.lanaudit.app.model.NetworkContextInfo
 import com.lanaudit.app.model.NetworkProfile
 import com.lanaudit.app.model.TrustClassification
+import com.lanaudit.app.network.ServiceInspector
 
 /**
  * Confidence-based network baseline comparison engine.
@@ -78,21 +79,36 @@ object BaselineComparisonEngine {
             locationPermissionGranted = locationPermissionGranted
         )
 
-        val matchedBaselineIds = mutableSetOf<String>()
-        val matchedCurrentIds = mutableSetOf<String>()
+        val matchedBaselineIndices = mutableSetOf<Int>()
+        val matchedCurrentIndices = mutableSetOf<Int>()
         val deviceChanges = mutableListOf<DeviceChangeEntry>()
         val ambiguousMatches = mutableListOf<AmbiguousMatchCandidate>()
         var unchangedTrusted = 0
         var unchangedOther = 0
 
-        val baselineByMac = baseline.devices
-            .filter { !it.mac.isNullOrBlank() }
-            .associateBy { it.mac!!.uppercase() }
-        val baselineById = baseline.devices.associateBy { it.id }
+        val baseDevices = baseline.devices
+        // Detect any MAC shared across 2+ IPs in either baseline or current devices, or already keyed as MAC@IP.
+        val sharedMacs = HashSet<String>().apply {
+            addAll(com.lanaudit.app.model.IdentityMemory.detectSharedMacs(currentDevices.map { it.ip to it.mac }))
+            addAll(com.lanaudit.app.model.IdentityMemory.detectSharedMacs(baseDevices.map { it.ip to it.mac }))
+            for (d in currentDevices + baseDevices) {
+                val norm = com.lanaudit.app.model.IdentityMemory.mac(d.mac) ?: continue
+                if (d.id.equals("$norm@${d.ip}", ignoreCase = true)) add(norm)
+            }
+        }
 
-        fun recordMatch(current: DeviceInfo, base: DeviceInfo, confidence: MatchConfidence) {
-            matchedCurrentIds.add(current.id)
-            matchedBaselineIds.add(base.id)
+        val baselineIndicesByMac = mutableMapOf<String, MutableList<Int>>()
+        baseDevices.forEachIndexed { idx, d ->
+            com.lanaudit.app.model.IdentityMemory.mac(d.mac)?.let { mac ->
+                baselineIndicesByMac.getOrPut(mac) { mutableListOf() }.add(idx)
+            }
+        }
+
+        fun recordMatch(currIdx: Int, baseIdx: Int, confidence: MatchConfidence) {
+            if (!matchedCurrentIndices.add(currIdx)) return
+            matchedBaselineIndices.add(baseIdx)
+            val current = currentDevices[currIdx]
+            val base = baseDevices[baseIdx]
             val diffs = diffDevice(base, current)
             if (diffs.isEmpty()) {
                 if (current.trust == TrustClassification.TRUSTED || base.trust == TrustClassification.TRUSTED) {
@@ -103,7 +119,7 @@ object BaselineComparisonEngine {
             } else {
                 deviceChanges.add(
                     DeviceChangeEntry(
-                        deviceKey = current.id,
+                        deviceKey = "${current.id}@${current.ip}#$currIdx",
                         displayName = current.displayName,
                         confidence = confidence,
                         changes = diffs,
@@ -114,120 +130,144 @@ object BaselineComparisonEngine {
             }
         }
 
-        // Pass 0: Explicit manual resolutions chosen by the user
-        for (curr in currentDevices) {
-            val resolvedBaseId = manualResolutions[curr.id] ?: continue
-            val base = baselineById[resolvedBaseId] ?: continue
-            if (base.id !in matchedBaselineIds) {
-                recordMatch(curr, base, MatchConfidence.HIGH)
-            }
-        }
-
-        // Pass 1: High-confidence exact non-randomised MAC match
-        for (curr in currentDevices) {
-            if (curr.id in matchedCurrentIds) continue
-            val mac = curr.mac?.uppercase() ?: continue
-            if (OuiDatabase.isLocallyAdministered(mac)) continue
-            val base = baselineByMac[mac] ?: continue
-            if (base.id !in matchedBaselineIds) {
-                recordMatch(curr, base, MatchConfidence.HIGH)
-            }
-        }
-
-        // Pass 2: Exact randomised MAC match (same device if MAC has not rotated yet)
-        for (curr in currentDevices) {
-            if (curr.id in matchedCurrentIds) continue
-            val mac = curr.mac?.uppercase() ?: continue
-            val base = baselineByMac[mac] ?: continue
-            if (base.id !in matchedBaselineIds) {
-                recordMatch(curr, base, MatchConfidence.MEDIUM)
-            }
-        }
-
-        // Pass 3: Gateway-to-gateway match (if MAC unavailable)
-        val currGw = currentDevices.firstOrNull { it.isGateway && it.id !in matchedCurrentIds }
-        val baseGw = baseline.devices.firstOrNull { it.isGateway && it.id !in matchedBaselineIds }
-        if (currGw != null && baseGw != null) {
-            if (currGw.mac == null || baseGw.mac == null || currGw.mac.equals(baseGw.mac, true)) {
-                recordMatch(currGw, baseGw, MatchConfidence.HIGH)
-            } else {
-                // Gateway MAC actually changed — flag as ambiguous/important change!
-                ambiguousMatches.add(
-                    AmbiguousMatchCandidate(
-                        candidateId = "${currGw.id}->${baseGw.id}",
-                        currentDevice = currGw,
-                        baselineDevice = baseGw,
-                        reason = "Gateway IP matches (${currGw.ip}), but hardware MAC changed (${baseGw.mac} -> ${currGw.mac}). Confirm whether the router or mesh node changed."
-                    )
+        fun recordAmbiguous(currIdx: Int, baseIdx: Int, reason: String) {
+            if (!matchedCurrentIndices.add(currIdx)) return
+            matchedBaselineIndices.add(baseIdx)
+            val current = currentDevices[currIdx]
+            val base = baseDevices[baseIdx]
+            ambiguousMatches.add(
+                AmbiguousMatchCandidate(
+                    candidateId = "${current.id}@${current.ip}->${base.id}@${base.ip}#${currIdx}_${baseIdx}",
+                    currentDevice = current,
+                    baselineDevice = base,
+                    reason = reason
                 )
-                matchedCurrentIds.add(currGw.id)
-                matchedBaselineIds.add(baseGw.id)
+            )
+        }
+
+        fun isSharedMac(d: DeviceInfo): Boolean {
+            val norm = com.lanaudit.app.model.IdentityMemory.mac(d.mac) ?: return false
+            return norm in sharedMacs
+        }
+
+        // Pass 0: Explicit manual resolutions chosen by the user (supports both "id|ip" and legacy "id" keys)
+        currentDevices.forEachIndexed { currIdx, curr ->
+            val resolvedKey = manualResolutions["${curr.id}|${curr.ip}"] ?: manualResolutions[curr.id] ?: return@forEachIndexed
+            val baseIdx = baseDevices.indexOfFirst { base ->
+                (resolvedKey == "${base.id}|${base.ip}" || resolvedKey == base.id)
+            }
+            if (baseIdx >= 0 && baseIdx !in matchedBaselineIndices) {
+                recordMatch(currIdx, baseIdx, MatchConfidence.HIGH)
             }
         }
 
-        // Pass 4: Exact hostname / mDNS / SSDP friendly name + same IP or vendor
-        for (curr in currentDevices) {
-            if (curr.id in matchedCurrentIds) continue
-            val remainingBase = baseline.devices.filter { it.id !in matchedBaselineIds }
-
-            val strongNameMatches = remainingBase.filter { base ->
-                sharesMeaningfulName(curr, base) &&
-                    (curr.mac == null || base.mac == null ||
-                        OuiDatabase.isLocallyAdministered(curr.mac) ||
-                        OuiDatabase.isLocallyAdministered(base.mac))
+        // Pass 0.5: Shared MAC devices match strictly by exact (MAC + IP)
+        currentDevices.forEachIndexed { currIdx, curr ->
+            if (currIdx in matchedCurrentIndices || !isSharedMac(curr)) return@forEachIndexed
+            val mac = com.lanaudit.app.model.IdentityMemory.mac(curr.mac) ?: return@forEachIndexed
+            val candidates = baselineIndicesByMac[mac].orEmpty()
+                .filter { it !in matchedBaselineIndices && baseDevices[it].ip == curr.ip }
+            if (candidates.size == 1) {
+                recordMatch(currIdx, candidates.first(), MatchConfidence.HIGH)
             }
+        }
 
-            if (strongNameMatches.size == 1) {
-                val base = strongNameMatches.first()
-                if (curr.ip == base.ip || curr.vendor == base.vendor) {
-                    recordMatch(curr, base, MatchConfidence.MEDIUM)
-                } else {
-                    ambiguousMatches.add(
-                        AmbiguousMatchCandidate(
-                            candidateId = "${curr.id}->${base.id}",
-                            currentDevice = curr,
-                            baselineDevice = base,
-                            reason = "Name matches (${curr.displayName}), but IP/MAC differs. Could be DHCP reassignment or MAC randomisation."
-                        )
-                    )
-                    matchedCurrentIds.add(curr.id)
-                    matchedBaselineIds.add(base.id)
+        // Pass 1: High-confidence exact non-randomised MAC match (non-shared MACs only)
+        currentDevices.forEachIndexed { currIdx, curr ->
+            if (currIdx in matchedCurrentIndices || isSharedMac(curr)) return@forEachIndexed
+            val mac = com.lanaudit.app.model.IdentityMemory.mac(curr.mac) ?: return@forEachIndexed
+            if (OuiDatabase.isLocallyAdministered(mac)) return@forEachIndexed
+            val candidates = baselineIndicesByMac[mac].orEmpty().filter { it !in matchedBaselineIndices }
+            if (candidates.size == 1) {
+                recordMatch(currIdx, candidates.first(), MatchConfidence.HIGH)
+            }
+        }
+
+        // Pass 2: Exact randomised MAC match (non-shared MACs only, same device if MAC has not rotated yet)
+        currentDevices.forEachIndexed { currIdx, curr ->
+            if (currIdx in matchedCurrentIndices || isSharedMac(curr)) return@forEachIndexed
+            val mac = com.lanaudit.app.model.IdentityMemory.mac(curr.mac) ?: return@forEachIndexed
+            val candidates = baselineIndicesByMac[mac].orEmpty().filter { it !in matchedBaselineIndices }
+            if (candidates.size == 1) {
+                recordMatch(currIdx, candidates.first(), MatchConfidence.MEDIUM)
+            }
+        }
+
+        // Pass 3: Gateway-to-gateway match (if MAC unavailable or gateway swapped)
+        val currGwIdx = currentDevices.indices.firstOrNull { currentDevices[it].isGateway && it !in matchedCurrentIndices }
+        val baseGwIdx = baseDevices.indices.firstOrNull { baseDevices[it].isGateway && it !in matchedBaselineIndices }
+        if (currGwIdx != null && baseGwIdx != null) {
+            val currGw = currentDevices[currGwIdx]
+            val baseGw = baseDevices[baseGwIdx]
+            if (currGw.mac == null || baseGw.mac == null || currGw.mac.equals(baseGw.mac, true)) {
+                recordMatch(currGwIdx, baseGwIdx, MatchConfidence.HIGH)
+            } else {
+                recordAmbiguous(
+                    currGwIdx,
+                    baseGwIdx,
+                    "Gateway IP matches (${currGw.ip}), but hardware MAC changed (${baseGw.mac} -> ${currGw.mac}). Confirm whether the router or mesh node changed."
+                )
+            }
+        }
+
+        // Pass 4 & 5: Hostname/mDNS/SSDP name matching & IP fallback
+        currentDevices.forEachIndexed { currIdx, curr ->
+            if (currIdx in matchedCurrentIndices) return@forEachIndexed
+            val remainingBaseIndices = baseDevices.indices.filter { it !in matchedBaselineIndices }
+
+            if (!isSharedMac(curr)) {
+                val strongNameMatches = remainingBaseIndices.filter { bIdx ->
+                    val base = baseDevices[bIdx]
+                    !isSharedMac(base) &&
+                        sharesMeaningfulName(curr, base) &&
+                        (curr.mac == null || base.mac == null ||
+                            OuiDatabase.isLocallyAdministered(curr.mac) ||
+                            OuiDatabase.isLocallyAdministered(base.mac))
                 }
-                continue
+
+                if (strongNameMatches.size == 1) {
+                    val baseIdx = strongNameMatches.first()
+                    val base = baseDevices[baseIdx]
+                    if (curr.ip == base.ip || sameKnownMaker(curr, base)) {
+                        recordMatch(currIdx, baseIdx, MatchConfidence.MEDIUM)
+                    } else {
+                        recordAmbiguous(
+                            currIdx,
+                            baseIdx,
+                            "Name matches (${curr.displayName}), but IP/MAC differs and manufacturer cannot confirm identity. Could be DHCP reassignment or MAC randomisation."
+                        )
+                    }
+                    return@forEachIndexed
+                }
             }
 
-            // Pass 5: Same IP address when MAC is unavailable on either side
-            val ipMatches = remainingBase.filter { it.ip == curr.ip }
+            // Pass 5: Same IP address when MAC is unavailable on either side, or MAC changed at the same IP
+            val ipMatches = remainingBaseIndices.filter { baseDevices[it].ip == curr.ip }
             if (ipMatches.size == 1) {
-                val base = ipMatches.first()
+                val baseIdx = ipMatches.first()
+                val base = baseDevices[baseIdx]
                 val macsConflict = curr.mac != null && base.mac != null &&
                     !curr.mac.equals(base.mac, ignoreCase = true)
                 if (!macsConflict) {
-                    recordMatch(curr, base, MatchConfidence.MEDIUM)
+                    recordMatch(currIdx, baseIdx, MatchConfidence.MEDIUM)
                 } else {
-                    // Two devices at same IP with different MACs: could be MAC rotation or DHCP reuse!
                     val bothRandom = OuiDatabase.isLocallyAdministered(curr.mac!!) ||
                         OuiDatabase.isLocallyAdministered(base.mac!!)
-                    ambiguousMatches.add(
-                        AmbiguousMatchCandidate(
-                            candidateId = "${curr.id}->${base.id}",
-                            currentDevice = curr,
-                            baselineDevice = base,
-                            reason = if (bothRandom) {
-                                "Same IP (${curr.ip}) with rotated private/randomised MAC address. Confirm whether this is the same device."
-                            } else {
-                                "Same IP (${curr.ip}) now held by a different MAC (${base.mac} -> ${curr.mac}). Could be DHCP reassignment."
-                            }
-                        )
+                    recordAmbiguous(
+                        currIdx,
+                        baseIdx,
+                        if (bothRandom) {
+                            "Same IP (${curr.ip}) with rotated private/randomised MAC address. Confirm whether this is the same device."
+                        } else {
+                            "Same IP (${curr.ip}) now held by a different MAC (${base.mac} -> ${curr.mac}). Could be DHCP reassignment."
+                        }
                     )
-                    matchedCurrentIds.add(curr.id)
-                    matchedBaselineIds.add(base.id)
                 }
             }
         }
 
-        val newlyObserved = currentDevices.filter { it.id !in matchedCurrentIds }
-        val notCurrentlyVisible = baseline.devices.filter { it.id !in matchedBaselineIds }
+        val newlyObserved = currentDevices.filterIndexed { idx, _ -> idx !in matchedCurrentIndices }
+        val notCurrentlyVisible = baseDevices.filterIndexed { idx, _ -> idx !in matchedBaselineIndices }
 
         return BaselineComparisonResult(
             profileId = profile.id,
@@ -314,8 +354,12 @@ object BaselineComparisonEngine {
         if (!baseName.isNullOrBlank() && !currName.isNullOrBlank() && baseName != currName) {
             diffs.add(FieldDiff("Device Name", baseName, currName))
         }
-        val basePorts = base.openPorts.map { it.port }.sorted()
-        val currPorts = curr.openPorts.map { it.port }.sorted()
+        // Only compare ports that both audits actually probed (prevents false port-drift alerts across standard vs deep scans).
+        val sameDepth = base.deepProbed != null && base.deepProbed == curr.deepProbed
+        fun comparable(d: DeviceInfo) = d.openPorts.map { it.port }
+            .filter { sameDepth || it in ServiceInspector.STANDARD_PORTS }.sorted()
+        val basePorts = comparable(base)
+        val currPorts = comparable(curr)
         if (basePorts != currPorts) {
             diffs.add(
                 FieldDiff(
@@ -332,6 +376,22 @@ object BaselineComparisonEngine {
         val aNames = collectNames(a)
         val bNames = collectNames(b)
         return aNames.any { it in bNames }
+    }
+
+    private fun knownMaker(d: DeviceInfo): String? =
+        com.lanaudit.app.model.DeviceNames.maker(d)
+            ?.trim()
+            ?.takeIf {
+                it.isNotEmpty() &&
+                    !it.equals("Unknown", ignoreCase = true) &&
+                    !it.equals("Private / Randomised MAC", ignoreCase = true)
+            }
+            ?.lowercase()
+
+    private fun sameKnownMaker(a: DeviceInfo, b: DeviceInfo): Boolean {
+        val ma = knownMaker(a) ?: return false
+        val mb = knownMaker(b) ?: return false
+        return ma == mb
     }
 
     private fun collectNames(d: DeviceInfo): Set<String> {

@@ -11,8 +11,6 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
-import java.io.BufferedReader
-import java.io.InputStreamReader
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.security.KeyStore
@@ -31,7 +29,7 @@ import javax.net.ssl.X509TrustManager
  */
 object ServiceInspector {
 
-    val STANDARD_PORTS = listOf(22, 53, 80, 443, 554, 8000, 8080, 8443, 8554)
+    val STANDARD_PORTS = listOf(21, 22, 23, 53, 80, 443, 554, 8000, 8080, 8443, 8554)
 
     val DEEP_SCAN_PORTS = listOf(
         21, 22, 23, 53, 80, 139, 443, 445, 554, 1900,
@@ -79,6 +77,9 @@ object ServiceInspector {
             tmf.trustManagers.filterIsInstance<X509TrustManager>().firstOrNull()
         }.getOrNull()
     }
+
+    /** A device that trickles its reply for ever must not hold up the whole audit. */
+    private const val MAX_REPLY_NANOS = 3_000_000_000L
 
     fun serviceNameForPort(port: Int): String = serviceNames[port] ?: "TCP/$port"
 
@@ -157,10 +158,15 @@ object ServiceInspector {
             Socket().use { socket ->
                 socket.connect(InetSocketAddress(ip, port), 500)
                 socket.soTimeout = 500
-                BufferedReader(InputStreamReader(socket.getInputStream()))
-                    .readLine()
-                    ?.trim()
-                    ?.take(120)
+                val input = socket.getInputStream()
+                val line = StringBuilder()
+                val deadline = System.nanoTime() + MAX_REPLY_NANOS
+                while (line.length < 240 && System.nanoTime() < deadline) {
+                    val next = input.read()
+                    if (next < 0 || next == '\n'.code) break
+                    line.append(next.toChar())
+                }
+                line.toString().trim().take(120).takeIf { it.isNotEmpty() }
             }
         }.getOrNull()
     }
@@ -255,7 +261,8 @@ object ServiceInspector {
         val bytes = ByteArray(8192)
         val input = socket.getInputStream()
         var totalRead = 0
-        while (totalRead < bytes.size) {
+        val deadline = System.nanoTime() + MAX_REPLY_NANOS
+        while (totalRead < bytes.size && System.nanoTime() < deadline) {
             val n = runCatching { input.read(bytes, totalRead, bytes.size - totalRead) }.getOrDefault(-1)
             if (n <= 0) break
             totalRead += n

@@ -120,24 +120,55 @@ object SsdpDiscovery {
     }
 
     fun parseUpnpDeviceXml(xml: String, base: SsdpInfo = SsdpInfo()): SsdpInfo {
-        fun extractTag(tag: String): String? {
+        // Prefer the root <device> block before nested <deviceList> sub-devices (e.g. WANConnectionDevice)
+        // so embedded sub-device metadata never overrides the physical router's own manufacturer/modelNumber.
+        val rootOnly = stripNestedDeviceLists(xml)
+
+        fun extractTag(source: String, tag: String): String? {
             val regex = Regex(
-                "<(?:[A-Za-z0-9_-]+:)?$tag[^>]*>(.*?)</(?:[A-Za-z0-9_-]+:)?$tag>",
+                "<(?:[A-Za-z0-9_-]+:)?$tag(?:\\s[^>]*)?>(.*?)</(?:[A-Za-z0-9_-]+:)?$tag>",
                 setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
             )
-            return regex.find(xml)?.groupValues?.getOrNull(1)
+            return regex.find(source)?.groupValues?.getOrNull(1)
+                ?.let(::unescapeXmlEntities)
                 ?.replace(Regex("\\s+"), " ")
                 ?.trim()
                 ?.takeIf { it.isNotEmpty() }
         }
 
+        fun extractRootFirst(tag: String): String? =
+            extractTag(rootOnly, tag) ?: extractTag(xml, tag)
+
         return base.copy(
-            friendlyName = extractTag("friendlyName") ?: base.friendlyName,
-            manufacturer = extractTag("manufacturer") ?: base.manufacturer,
-            modelName = extractTag("modelName") ?: base.modelName,
-            modelNumber = extractTag("modelNumber") ?: base.modelNumber,
-            deviceType = extractTag("deviceType") ?: base.deviceType
+            friendlyName = extractRootFirst("friendlyName") ?: base.friendlyName,
+            manufacturer = extractRootFirst("manufacturer") ?: base.manufacturer,
+            modelName = extractRootFirst("modelName") ?: base.modelName,
+            modelNumber = extractRootFirst("modelNumber") ?: base.modelNumber,
+            deviceType = extractRootFirst("deviceType") ?: base.deviceType
         )
+    }
+
+    private fun stripNestedDeviceLists(xml: String): String {
+        return xml.replace(
+            Regex("<(?:[A-Za-z0-9_-]+:)?deviceList(?:\\s[^>]*)?>.*?</(?:[A-Za-z0-9_-]+:)?deviceList>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)),
+            ""
+        )
+    }
+
+    private fun unescapeXmlEntities(raw: String): String {
+        var out = raw
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+        out = Regex("&#x([0-9A-Fa-f]+);").replace(out) { m ->
+            m.groupValues[1].toIntOrNull(16)?.takeIf { it in 32..0x10FFFF }?.let { String(Character.toChars(it)) } ?: ""
+        }
+        out = Regex("&#(\\d+);").replace(out) { m ->
+            m.groupValues[1].toIntOrNull()?.takeIf { it in 32..0x10FFFF }?.let { String(Character.toChars(it)) } ?: ""
+        }
+        return out
     }
 
     private fun fetchAndMergeUpnpXml(locationUrl: String, base: SsdpInfo): SsdpInfo {
@@ -151,15 +182,24 @@ object SsdpDiscovery {
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 connectTimeout = 1200
                 readTimeout = 1500
+                // Never follow redirects that could leave the local private LAN.
+                instanceFollowRedirects = false
                 requestMethod = "GET"
                 setRequestProperty("User-Agent", "LanAudit/1.0")
             }
             try {
                 if (conn.responseCode in 200..299) {
                     val xml = conn.inputStream.bufferedReader().use { reader ->
-                        val buf = CharArray(16384)
-                        val count = reader.read(buf)
-                        if (count > 0) String(buf, 0, count) else ""
+                        val sb = StringBuilder(4096)
+                        val buf = CharArray(4096)
+                        val maxChars = 32768
+                        val deadline = System.nanoTime() + 4_000_000_000L
+                        while (sb.length < maxChars && System.nanoTime() < deadline) {
+                            val n = reader.read(buf, 0, minOf(buf.size, maxChars - sb.length))
+                            if (n <= 0) break
+                            sb.append(buf, 0, n)
+                        }
+                        sb.toString()
                     }
                     if (xml.isNotBlank()) {
                         parseUpnpDeviceXml(xml, base)
@@ -175,16 +215,30 @@ object SsdpDiscovery {
         }.getOrDefault(base)
     }
 
-    private fun mergeSsdp(existing: SsdpInfo?, incoming: SsdpInfo): SsdpInfo {
+    internal fun mergeSsdp(existing: SsdpInfo?, incoming: SsdpInfo): SsdpInfo {
         if (existing == null) return incoming
+        // Prefer InternetGatewayDevice / upnp:rootdevice descriptions over auxiliary sub-services (e.g. MediaServer)
+        val preferIncomingLocation = !incoming.locationUrl.isNullOrBlank() &&
+            isHigherPriorityDeviceType(incoming.deviceType, existing.deviceType)
         return SsdpInfo(
             friendlyName = existing.friendlyName ?: incoming.friendlyName,
             manufacturer = existing.manufacturer ?: incoming.manufacturer,
             modelName = existing.modelName ?: incoming.modelName,
             modelNumber = existing.modelNumber ?: incoming.modelNumber,
-            deviceType = existing.deviceType ?: incoming.deviceType,
+            deviceType = if (preferIncomingLocation) incoming.deviceType ?: existing.deviceType else existing.deviceType ?: incoming.deviceType,
             serverHeader = existing.serverHeader ?: incoming.serverHeader,
-            locationUrl = existing.locationUrl ?: incoming.locationUrl
+            locationUrl = if (preferIncomingLocation) incoming.locationUrl else existing.locationUrl ?: incoming.locationUrl
         )
+    }
+
+    private fun isHigherPriorityDeviceType(candidate: String?, current: String?): Boolean {
+        fun rank(st: String?): Int = when {
+            st == null -> 0
+            st.contains("InternetGatewayDevice", ignoreCase = true) -> 3
+            st.contains("upnp:rootdevice", ignoreCase = true) -> 2
+            st.contains("Basic:", ignoreCase = true) -> 1
+            else -> 0
+        }
+        return rank(candidate) > rank(current)
     }
 }

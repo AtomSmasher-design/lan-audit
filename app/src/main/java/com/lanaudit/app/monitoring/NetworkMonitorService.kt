@@ -20,6 +20,7 @@ import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import com.lanaudit.app.MainActivity
 import com.lanaudit.app.data.AuditRepository
+import com.lanaudit.app.diagnostics.OutageAnalyticsEngine
 import com.lanaudit.app.model.MonitoringBatteryMode
 import com.lanaudit.app.model.MonitoringSessionSpan
 import com.lanaudit.app.model.MonitoringSettings
@@ -35,8 +36,10 @@ import com.lanaudit.app.network.NetworkInfoProvider
 import com.lanaudit.app.network.SignalDiagnosticsMath
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -46,6 +49,7 @@ import kotlinx.coroutines.sync.withLock
 import java.util.Calendar
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Optional, user-initiated passive network configuration & reliability monitor (F1 & F6 hardened).
@@ -69,6 +73,13 @@ class NetworkMonitorService : Service() {
         private const val GROUP_ALERTS = "com.lanaudit.app.ALERTS_GROUP"
         private const val FOREGROUND_NOTIFICATION_ID = 2001
 
+        /** Set when the stop came from the notification, so the saved setting is switched off too. */
+        private const val EXTRA_TURN_OFF = "turn_off"
+        private const val STILL_WORKING_INTERVAL_MS = 10 * 60_000L
+
+        /** Outlives the service. Its own scope is cancelled straight after a stop, before the last records are saved. */
+        private val closingScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
 
@@ -80,6 +91,13 @@ class NetworkMonitorService : Service() {
         fun stop(context: Context) {
             val intent = Intent(context, NetworkMonitorService::class.java).setAction(ACTION_STOP)
             runCatching { context.startService(intent) }
+        }
+
+        fun currentBootId(context: Context): String {
+            val bootCount = runCatching {
+                Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1)
+            }.getOrDefault(-1)
+            return if (bootCount >= 0) "boot_$bootCount" else "boot_approx_${(System.currentTimeMillis() - SystemClock.elapsedRealtime()) / 60_000L}"
         }
 
         fun isWithinQuietHours(settings: MonitoringSettings, hourOfDay: Int): Boolean {
@@ -104,16 +122,54 @@ class NetworkMonitorService : Service() {
     private var activeSessionEpoch: Long? = null
     private var activeSpan: MonitoringSessionSpan? = null
     private var activeOutage: OutageEvent? = null
+    private var activeOutageOrigin: OutageOrigin? = null
     private var activeNetworkHandle: Long? = null
     private var callbackRegistered = false
+    private val sessionClosed = AtomicBoolean(false)
     private val lastAlertTimestampByKey = ConcurrentHashMap<String, Long>()
     private var alertNotificationCounter = 2100
 
-    private fun currentBootId(): String {
-        val bootCount = runCatching {
-            Settings.Global.getInt(contentResolver, Settings.Global.BOOT_COUNT, -1)
-        }.getOrDefault(-1)
-        return if (bootCount >= 0) "boot_$bootCount" else "boot_approx_${(System.currentTimeMillis() - SystemClock.elapsedRealtime()) / 60_000L}"
+    internal enum class WifiState { ABSENT, NO_INTERNET, ONLINE }
+    private var wifiWasDownBehindMobile = false
+    private var wifiCallbackRegistered = false
+    private val lastWifiValidated = ConcurrentHashMap<Long, Boolean>()
+    private val wifiDownTracker = WifiDownBehindMobileTracker()
+    private val wifiJoinRecheckTimers = WifiJoinRecheckTimers()
+
+    private data class WifiReading(
+        val state: WifiState,
+        val gatewayIp: String?,
+        val networkHandle: Long?
+    )
+
+    /** The home Wi-Fi itself, even when Android has moved the phone to mobile data. Also returns its gateway and handle. */
+    private fun readWifi(): WifiReading {
+        @Suppress("DEPRECATION")
+        val wifi = connectivityManager.allNetworks.firstOrNull { net ->
+            connectivityManager.getNetworkCapabilities(net)?.let {
+                it.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && !it.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            } == true
+        } ?: return WifiReading(WifiState.ABSENT, null, null)
+        val online = connectivityManager.getNetworkCapabilities(wifi)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+        val gateway = connectivityManager.getLinkProperties(wifi)?.routes
+            ?.firstOrNull { it.isDefaultRoute && it.gateway is java.net.Inet4Address }?.gateway?.hostAddress
+        return WifiReading(if (online) WifiState.ONLINE else WifiState.NO_INTERNET, gateway, wifi.networkHandle)
+    }
+
+    // Reports only when Wi-Fi gains or loses internet, or disappears. Signal changes are ignored.
+    private val wifiCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+            val online = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            if (lastWifiValidated.put(network.networkHandle, online) != online) evaluateNetworkChange("Wi-Fi internet access changed")
+        }
+
+        override fun onLost(network: Network) {
+            lastWifiValidated.remove(network.networkHandle)
+            wifiDownTracker.onWifiLost(network.networkHandle)
+            // Cancel ONLY this lost Wi-Fi connection's timer; never cancel a newer connection's timer.
+            wifiJoinRecheckTimers.cancel(network.networkHandle)
+            evaluateNetworkChange("Wi-Fi disconnected")
+        }
     }
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
@@ -153,13 +209,18 @@ class NetworkMonitorService : Service() {
                 activeSessionEpoch = null
                 activeSpan = null
                 activeOutage = null
+                activeOutageOrigin = null
+                wifiWasDownBehindMobile = false
+                lastWifiValidated.clear()
+                wifiJoinRecheckTimers.cancelAll()
+                wifiDownTracker.reset()
             }
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            stopMonitoringCleanly()
+            stopMonitoringCleanly(turnOff = intent.getBooleanExtra(EXTRA_TURN_OFF, false))
             return START_NOT_STICKY
         }
 
@@ -178,6 +239,7 @@ class NetworkMonitorService : Service() {
             val initialNet = networkInfoProvider.getCurrentNetworkInfo()
             lastSnapshot = initialNet
             activeNetworkHandle = connectivityManager.activeNetwork?.networkHandle
+            sessionClosed.set(false)
             serviceScope.launch {
                 evalMutex.withLock {
                     // C4 FIX: Capture sessionEpoch ONCE when session begins; bind ALL session & shutdown writes to it!
@@ -186,25 +248,29 @@ class NetworkMonitorService : Service() {
                     val store = repository.loadStore()
                     val now = System.currentTimeMillis()
                     val elapsed = SystemClock.elapsedRealtime()
-                    val boot = currentBootId()
+                    val boot = currentBootId(this@NetworkMonitorService)
                     val activeProfileName = store.networkProfiles.firstOrNull { it.id == store.activeProfileId }?.name
 
-                    // Close any orphaned ONGOING outage left from a previous reboot/kill honestly (never false recovery!)
-                    store.outageEvents.filter { it.outcome == OutageOutcome.ONGOING }.forEach { orphan ->
-                        val outcome = if (orphan.bootId != null && orphan.bootId != boot) {
-                            OutageOutcome.REBOOT_INTERRUPTED
-                        } else {
-                            OutageOutcome.PERMISSION_OR_SYSTEM_INTERRUPTED
-                        }
-                        val closedOrphan = orphan.copy(
-                            monitoringEndedAtEpochMs = orphan.lastObservedAtEpochMs ?: orphan.startedAtEpochMs,
-                            monitoringEndedElapsedRealtimeMs = orphan.lastObservedElapsedRealtimeMs ?: orphan.startedElapsedRealtimeMs,
-                            outcome = outcome
-                        )
-                        repository.recordOutageEvent(closedOrphan, expectedEpoch = epoch)
+                    // Close whatever a previous reboot/kill left open honestly (never false recovery!)
+                    if (OutageAnalyticsEngine.wasInterrupted(store)) {
+                        repository.updateStoreResult(expectedEpoch = epoch) { OutageAnalyticsEngine.closeInterrupted(it, boot) }
                     }
 
-                    val startedOffline = !initialNet.isValidated || initialNet.transportLabel == "None"
+                    val wifiReading = readWifi()
+                    val initialWifiState = wifiReading.state
+                    val initialWifiGateway = wifiReading.gatewayIp
+                    val initialEval = wifiDownTracker.evaluate(
+                        wifiState = initialWifiState,
+                        wifiHandle = wifiReading.networkHandle,
+                        current = initialNet,
+                        elapsedMs = elapsed
+                    )
+                    val initialDownBehindMobile = initialEval.isDownBehindMobile
+                    wifiWasDownBehindMobile = initialDownBehindMobile
+                    if (initialEval.scheduleRecheckForHandle != null) {
+                        scheduleWifiJoinRecheck(initialEval.scheduleRecheckForHandle, initialEval.recheckDelayMs)
+                    }
+                    val startedOffline = !initialNet.isValidated || initialNet.transportLabel == "None" || initialDownBehindMobile
                     val span = MonitoringSessionSpan(
                         id = UUID.randomUUID().toString(),
                         startedAtEpochMs = now,
@@ -212,13 +278,21 @@ class NetworkMonitorService : Service() {
                         networkProfileName = activeProfileName,
                         startedElapsedRealtimeMs = elapsed,
                         bootId = boot,
-                        startedOffline = startedOffline
+                        startedOffline = startedOffline,
+                        lastObservedAtEpochMs = now,
+                        lastObservedElapsedRealtimeMs = elapsed
                     )
                     activeSpan = span
                     repository.upsertMonitoringSpan(span, expectedEpoch = epoch)
 
                     // F6: If monitoring started while already offline, open an active outage observation immediately
                     if (startedOffline) {
+                        val origin = OutageRecoveryEvaluator.originWhenStartedOffline(
+                            initialNet = initialNet,
+                            wifiState = initialWifiState,
+                            wifiGateway = initialWifiGateway,
+                            downBehindMobile = initialDownBehindMobile
+                        )
                         val outage = OutageEvent(
                             id = UUID.randomUUID().toString(),
                             startedAtEpochMs = now,
@@ -227,23 +301,37 @@ class NetworkMonitorService : Service() {
                             lastObservedAtEpochMs = now,
                             lastObservedElapsedRealtimeMs = elapsed,
                             outcome = OutageOutcome.ONGOING,
-                            category = if (initialNet.isWifiConnected) OutageCategory.ANDROID_VALIDATION_FAILURE else OutageCategory.CONFIRMED_DEVICE_DISCONNECTION,
+                            category = if (origin.transport == OutageOriginTransport.WIFI || initialNet.isWifiConnected) OutageCategory.ANDROID_VALIDATION_FAILURE else OutageCategory.CONFIRMED_DEVICE_DISCONNECTION,
                             networkProfileName = activeProfileName,
-                            wifiConnectedAtStart = initialNet.isWifiConnected,
-                            gatewayIpAtStart = initialNet.gatewayIp,
+                            wifiConnectedAtStart = origin.transport == OutageOriginTransport.WIFI || initialNet.isWifiConnected,
+                            gatewayIpAtStart = origin.gatewayIp,
                             vpnActiveAtStart = initialNet.vpnActive,
-                            validatedAtStart = initialNet.isValidated,
+                            validatedAtStart = initialNet.isValidated && !initialDownBehindMobile,
                             rssiDbmAtStart = initialNet.rssiDbm,
-                            note = "Monitoring started while offline/unvalidated"
+                            note = if (initialDownBehindMobile) "Wi-Fi had no internet. The phone was using mobile data." else "Monitoring started while offline/unvalidated"
                         )
                         activeOutage = outage
+                        activeOutageOrigin = origin
                         repository.recordOutageEvent(outage, expectedEpoch = epoch)
                     }
+                }
+            }
+            serviceScope.launch {
+                while (true) {
+                    delay(STILL_WORKING_INTERVAL_MS)
+                    evalMutex.withLock { activeSessionEpoch?.let(repository::epochFor)?.let { noteStillWorking(it) } }
                 }
             }
             runCatching {
                 connectivityManager.registerDefaultNetworkCallback(networkCallback)
                 callbackRegistered = true
+            }
+            runCatching {
+                connectivityManager.registerNetworkCallback(
+                    android.net.NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(),
+                    wifiCallback
+                )
+                wifiCallbackRegistered = true
             }
         }
 
@@ -251,53 +339,82 @@ class NetworkMonitorService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun stopMonitoringCleanly() {
+    private fun stopMonitoringCleanly(turnOff: Boolean = false) {
         _isRunning.value = false
         if (callbackRegistered) {
             runCatching { connectivityManager.unregisterNetworkCallback(networkCallback) }
             callbackRegistered = false
         }
+        if (wifiCallbackRegistered) {
+            runCatching { connectivityManager.unregisterNetworkCallback(wifiCallback) }
+            wifiCallbackRegistered = false
+        }
+        lastWifiValidated.clear()
+        wifiJoinRecheckTimers.cancelAll()
+        wifiDownTracker.reset()
+        closeSession(turnOff)
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    /**
+     * Saves the end of this session in one write. [evalMutex] is released first, because a restore can hold the store
+     * while it waits for that lock. A check that is already running finishes before the session is taken over.
+     */
+    private fun closeSession(turnOff: Boolean) {
+        if (!sessionClosed.compareAndSet(false, true)) return
         val now = System.currentTimeMillis()
         val elapsed = SystemClock.elapsedRealtime()
-        val capturedSessionEpoch = activeSessionEpoch
-        val spanToClose = activeSpan
-        val openOutage = activeOutage
-        activeSessionEpoch = null
-        activeSpan = null
-        activeOutage = null
-        serviceScope.launch {
-            evalMutex.withLock {
-                // C4 FIX: Use ONLY the original capturedSessionEpoch — NEVER re-read repository.currentEpoch here!
-                // If delete/restore already bumped the repository epoch, stale writes are rejected cleanly.
-                val epoch = capturedSessionEpoch ?: return@withLock
-                if (spanToClose != null) {
-                    repository.upsertMonitoringSpan(
-                        spanToClose.copy(endedAtEpochMs = now, endedElapsedRealtimeMs = elapsed),
-                        expectedEpoch = epoch
+        closingScope.launch {
+            val (session, span, outage) = evalMutex.withLock {
+                val taken = Triple(activeSessionEpoch, activeSpan, activeOutage)
+                activeSessionEpoch = null
+                activeSpan = null
+                activeOutage = null
+                activeOutageOrigin = null
+                wifiWasDownBehindMobile = false
+                taken
+            }
+            // C4 FIX: A reset or restore since this session began ends it for good, so a late write can never bring it back.
+            val epoch = session?.let(repository::epochFor) ?: return@launch
+            val endedSpan = span?.copy(
+                endedAtEpochMs = now,
+                endedElapsedRealtimeMs = elapsed,
+                lastObservedAtEpochMs = now,
+                lastObservedElapsedRealtimeMs = elapsed
+            )
+            // F6 FIX: Stopping monitoring records monitoringEndedAtEpochMs & MONITORING_ENDED —
+            // NEVER sets confirmedRecoveredAtEpochMs or restoredAtEpochMs!
+            val endedOutage = outage?.takeIf { it.outcome == OutageOutcome.ONGOING }?.let {
+                it.copy(
+                    lastObservedAtEpochMs = now,
+                    lastObservedElapsedRealtimeMs = elapsed,
+                    monitoringEndedAtEpochMs = now,
+                    monitoringEndedElapsedRealtimeMs = elapsed,
+                    outcome = OutageOutcome.MONITORING_ENDED,
+                    note = "${it.note} (Monitoring stopped — recovery not confirmed)".trim()
+                )
+            }
+            runCatching {
+                repository.updateStoreResult(expectedEpoch = epoch) { saved ->
+                    saved.copy(
+                        monitoringSpans = (listOfNotNull(endedSpan) + saved.monitoringSpans.filterNot { it.id == endedSpan?.id }).take(500),
+                        outageEvents = (listOfNotNull(endedOutage) + saved.outageEvents.filterNot { it.id == endedOutage?.id }).take(500),
+                        monitoringSettings = if (turnOff) saved.monitoringSettings.copy(enabled = false) else saved.monitoringSettings
                     )
-                }
-                // F6 FIX: Stopping monitoring records monitoringEndedAtEpochMs & MONITORING_ENDED —
-                // NEVER sets confirmedRecoveredAtEpochMs or restoredAtEpochMs!
-                if (openOutage != null && openOutage.outcome == OutageOutcome.ONGOING) {
-                    repository.recordOutageEvent(
-                        openOutage.copy(
-                            lastObservedAtEpochMs = now,
-                            lastObservedElapsedRealtimeMs = elapsed,
-                            monitoringEndedAtEpochMs = now,
-                            monitoringEndedElapsedRealtimeMs = elapsed,
-                            outcome = OutageOutcome.MONITORING_ENDED,
-                            note = "${openOutage.note} (Monitoring stopped — recovery not confirmed)".trim()
-                        ),
-                        expectedEpoch = epoch
-                    )
-                }
-                if (repository.currentEpoch == epoch) {
-                    repository.updateMonitoringSettings { it.copy(enabled = false) }
                 }
             }
         }
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+    }
+
+    /** Saves that monitoring is still working, at most every ten minutes, so unwatched time is never counted. */
+    private suspend fun noteStillWorking(epoch: Long) {
+        val span = activeSpan ?: return
+        val elapsed = SystemClock.elapsedRealtime()
+        if (elapsed - (span.lastObservedElapsedRealtimeMs ?: 0L) < STILL_WORKING_INTERVAL_MS) return
+        val seen = span.copy(lastObservedAtEpochMs = System.currentTimeMillis(), lastObservedElapsedRealtimeMs = elapsed)
+        activeSpan = seen
+        repository.upsertMonitoringSpan(seen, expectedEpoch = epoch)
     }
 
     override fun onDestroy() {
@@ -307,27 +424,57 @@ class NetworkMonitorService : Service() {
             runCatching { connectivityManager.unregisterNetworkCallback(networkCallback) }
             callbackRegistered = false
         }
+        if (wifiCallbackRegistered) {
+            runCatching { connectivityManager.unregisterNetworkCallback(wifiCallback) }
+            wifiCallbackRegistered = false
+        }
+        lastWifiValidated.clear()
+        wifiJoinRecheckTimers.cancelAll()
+        wifiDownTracker.reset()
+        closeSession(turnOff = false)
         serviceScope.cancel()
         super.onDestroy()
     }
 
+    private fun scheduleWifiJoinRecheck(handle: Long, delayMs: Long) {
+        wifiJoinRecheckTimers.scheduleIfAbsent(handle) {
+            serviceScope.launch {
+                val targetElapsed = SystemClock.elapsedRealtime() + delayMs
+                while (true) {
+                    val remaining = targetElapsed - SystemClock.elapsedRealtime()
+                    if (remaining <= 0L) break
+                    delay(remaining)
+                }
+                evaluateNetworkChange("Wi-Fi remained unvalidated after joining", callbackNetworkHandle = handle, isScheduledRecheck = true)
+            }
+        }
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun evaluateNetworkChange(triggerReason: String, callbackNetworkHandle: Long? = null) {
+    private fun evaluateNetworkChange(
+        triggerReason: String,
+        callbackNetworkHandle: Long? = null,
+        isScheduledRecheck: Boolean = false
+    ) {
         serviceScope.launch {
             evalMutex.withLock {
-                // C4 FIX: Bind callback writes strictly to the active session's original epoch!
-                val epoch = activeSessionEpoch ?: return@withLock
-                if (repository.currentEpoch != epoch) {
+                // C4 FIX: Only a reset or restore ends the session. Choosing or deleting a saved network moves the epoch
+                // on as well, and monitoring carries on under the new one.
+                val session = activeSessionEpoch ?: return@withLock
+                val epoch = repository.epochFor(session)
+                if (epoch == null) {
                     stopMonitoringCleanly()
                     return@withLock
                 }
+                activeSessionEpoch = epoch
                 val store = repository.loadStore()
                 val settings = store.monitoringSettings
                 if (!settings.enabled || settings.batteryMode == MonitoringBatteryMode.MANUAL_ONLY) {
-                    stopMonitoringCleanly()
+                    stopMonitoringCleanly(turnOff = true)
                     return@withLock
                 }
+                noteStillWorking(epoch)
 
                 // Passive battery threshold inspection (Section 4E)
                 val bm = getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
@@ -343,11 +490,31 @@ class NetworkMonitorService : Service() {
                 val current = networkInfoProvider.getCurrentNetworkInfo()
                 val previous = lastSnapshot
                 lastSnapshot = current
-                if (previous == null) return@withLock
-
                 val now = System.currentTimeMillis()
                 val elapsed = SystemClock.elapsedRealtime()
-                val boot = currentBootId()
+                val wifiReading = readWifi()
+                val wifiState = wifiReading.state
+                val wifiGateway = wifiReading.gatewayIp
+                val wasDownBehindMobile = wifiWasDownBehindMobile
+                // Only treat Wi-Fi as down behind mobile data if this Wi-Fi connection was validated earlier
+                // in this session, or remains unvalidated 30 seconds after joining (one scheduled re-check).
+                val wifiEval = wifiDownTracker.evaluate(
+                    wifiState = wifiState,
+                    wifiHandle = wifiReading.networkHandle,
+                    current = current,
+                    elapsedMs = elapsed,
+                    isScheduledRecheck = isScheduledRecheck
+                )
+                if (wifiState == WifiState.ONLINE && wifiReading.networkHandle != null) {
+                    wifiJoinRecheckTimers.cancel(wifiReading.networkHandle)
+                } else if (wifiState == WifiState.NO_INTERNET && wifiEval.scheduleRecheckForHandle != null) {
+                    scheduleWifiJoinRecheck(wifiEval.scheduleRecheckForHandle, wifiEval.recheckDelayMs)
+                }
+                val downBehindMobile = wifiEval.isDownBehindMobile
+                wifiWasDownBehindMobile = downBehindMobile
+                if (previous == null) return@withLock
+
+                val boot = currentBootId(this@NetworkMonitorService)
                 val activeProfile = store.networkProfiles.firstOrNull { it.id == store.activeProfileId }
                 val knownSsids = store.networkProfiles.mapNotNull { it.baseline?.ssid?.lowercase() }.toSet()
 
@@ -374,14 +541,20 @@ class NetworkMonitorService : Service() {
                 }
 
                 // F6 FIX: Honest outage observation state transitions
-                val wasHealthy = previous.isValidated && previous.transportLabel != "None"
-                val isHealthy = current.isValidated && current.transportLabel != "None"
-                val networkChanged = previous.transportLabel != current.transportLabel ||
-                    (previous.wifiSsid != null && current.wifiSsid != null && previous.wifiSsid != current.wifiSsid)
+                val wasHealthy = previous.isValidated && previous.transportLabel != "None" && !wasDownBehindMobile
+                val isHealthy = current.isValidated && current.transportLabel != "None" && !downBehindMobile
 
                 if (wasHealthy && !isHealthy && activeOutage == null) {
+                    val origin = OutageRecoveryEvaluator.originOnStart(
+                        previous = previous,
+                        current = current,
+                        wifiState = wifiState,
+                        wifiGateway = wifiGateway,
+                        downBehindMobile = downBehindMobile
+                    )
                     val cat = when {
-                        previous.isWifiConnected && !current.isWifiConnected -> OutageCategory.WIFI_INTERRUPTION
+                        downBehindMobile -> OutageCategory.ANDROID_VALIDATION_FAILURE
+                        origin.transport == OutageOriginTransport.WIFI && !current.isWifiConnected -> OutageCategory.WIFI_INTERRUPTION
                         previous.vpnActive && !current.vpnActive -> OutageCategory.VPN_INTERRUPTION
                         current.isWifiConnected && !current.isValidated -> OutageCategory.ANDROID_VALIDATION_FAILURE
                         else -> OutageCategory.CONFIRMED_DEVICE_DISCONNECTION
@@ -396,14 +569,15 @@ class NetworkMonitorService : Service() {
                         outcome = OutageOutcome.ONGOING,
                         category = cat,
                         networkProfileName = activeProfile?.name,
-                        wifiConnectedAtStart = current.isWifiConnected,
-                        gatewayIpAtStart = current.gatewayIp,
+                        wifiConnectedAtStart = origin.transport == OutageOriginTransport.WIFI || current.isWifiConnected,
+                        gatewayIpAtStart = origin.gatewayIp,
                         vpnActiveAtStart = current.vpnActive,
-                        validatedAtStart = current.isValidated,
+                        validatedAtStart = current.isValidated && !downBehindMobile,
                         rssiDbmAtStart = current.rssiDbm,
-                        note = triggerReason
+                        note = if (downBehindMobile) "Wi-Fi had no internet. The phone was using mobile data." else triggerReason
                     )
                     activeOutage = outage
+                    activeOutageOrigin = origin
                     repository.recordOutageEvent(outage, expectedEpoch = epoch)
                 } else if (activeOutage != null && !isHealthy) {
                     // Refresh lastObserved heartbeat while still observing outage
@@ -411,10 +585,18 @@ class NetworkMonitorService : Service() {
                     activeOutage = refreshed
                     repository.recordOutageEvent(refreshed, expectedEpoch = epoch)
                 } else if (activeOutage != null && isHealthy) {
-                    // Switching to a completely different network/transport does NOT prove original network recovered!
-                    val sameOriginalNetwork = !networkChanged &&
-                        (activeOutage!!.gatewayIpAtStart == null || current.gatewayIp == null || activeOutage!!.gatewayIpAtStart == current.gatewayIp)
-                    val closed = if (sameOriginalNetwork) {
+                    // Decide recovery strictly from how the outage STARTED, never from the last transient snapshot.
+                    val origin = activeOutageOrigin ?: OutageOrigin(
+                        transport = if (activeOutage!!.wifiConnectedAtStart) OutageOriginTransport.WIFI else OutageOriginTransport.OTHER,
+                        gatewayIp = activeOutage!!.gatewayIpAtStart
+                    )
+                    val outcome = OutageRecoveryEvaluator.evaluateRecoveryOutcome(
+                        origin = origin,
+                        current = current,
+                        wifiState = wifiState,
+                        wifiGateway = wifiGateway
+                    )
+                    val closed = if (outcome == OutageOutcome.CONFIRMED_RECOVERY) {
                         activeOutage!!.copy(
                             lastObservedAtEpochMs = now,
                             lastObservedElapsedRealtimeMs = elapsed,
@@ -434,6 +616,7 @@ class NetworkMonitorService : Service() {
                         )
                     }
                     activeOutage = null
+                    activeOutageOrigin = null
                     repository.recordOutageEvent(closed, expectedEpoch = epoch)
                 }
 
@@ -591,7 +774,7 @@ class NetworkMonitorService : Service() {
         val stopIntent = PendingIntent.getService(
             this,
             2,
-            Intent(this, NetworkMonitorService::class.java).setAction(ACTION_STOP),
+            Intent(this, NetworkMonitorService::class.java).setAction(ACTION_STOP).putExtra(EXTRA_TURN_OFF, true),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
@@ -624,5 +807,242 @@ class NetworkMonitorService : Service() {
         }
         nm.createNotificationChannel(statusChannel)
         nm.createNotificationChannel(alertsChannel)
+    }
+}
+
+enum class OutageOriginTransport { WIFI, ETHERNET, MOBILE_DATA, OTHER }
+
+/**
+ * Manages at most one active join-recheck timer per Wi-Fi network handle so losing an older
+ * Wi-Fi connection never cancels a newer connection's pending timer.
+ */
+internal class WifiJoinRecheckTimers {
+    private val jobs = ConcurrentHashMap<Long, Job>()
+
+    fun scheduleIfAbsent(handle: Long, launch: () -> Job): Boolean {
+        if (jobs[handle]?.isActive == true) return false
+        val job = launch()
+        val prev = jobs.putIfAbsent(handle, job)
+        if (prev != null && prev.isActive) {
+            job.cancel()
+            return false
+        }
+        jobs[handle] = job
+        job.invokeOnCompletion { jobs.remove(handle, job) }
+        return true
+    }
+
+    fun cancel(handle: Long) {
+        jobs.remove(handle)?.cancel()
+    }
+
+    fun cancelAll() {
+        val keys = jobs.keys.toList()
+        for (k in keys) jobs.remove(k)?.cancel()
+    }
+
+    fun hasActiveTimer(handle: Long): Boolean = jobs[handle]?.isActive == true
+}
+
+internal class WifiDownBehindMobileTracker(
+    val graceMs: Long = 30_000L
+) {
+    data class Evaluation(
+        val isDownBehindMobile: Boolean,
+        val scheduleRecheckForHandle: Long? = null,
+        val recheckDelayMs: Long = 0L
+    )
+
+    private val validatedHandles = HashSet<Long>()
+    private val firstUnvalidatedAtMs = HashMap<Long, Long>()
+    private val recheckScheduledHandles = HashSet<Long>()
+
+    @Synchronized
+    fun onWifiLost(handle: Long) {
+        validatedHandles.remove(handle)
+        firstUnvalidatedAtMs.remove(handle)
+        recheckScheduledHandles.remove(handle)
+    }
+
+    @Synchronized
+    fun reset() {
+        validatedHandles.clear()
+        firstUnvalidatedAtMs.clear()
+        recheckScheduledHandles.clear()
+    }
+
+    @Synchronized
+    fun evaluate(
+        wifiState: NetworkMonitorService.WifiState,
+        wifiHandle: Long?,
+        current: NetworkContextInfo,
+        elapsedMs: Long,
+        isScheduledRecheck: Boolean = false
+    ): Evaluation {
+        if (wifiState == NetworkMonitorService.WifiState.ONLINE && wifiHandle != null) {
+            validatedHandles.add(wifiHandle)
+            firstUnvalidatedAtMs.remove(wifiHandle)
+            recheckScheduledHandles.remove(wifiHandle)
+            return Evaluation(isDownBehindMobile = false)
+        }
+        if (wifiState != NetworkMonitorService.WifiState.NO_INTERNET || wifiHandle == null) {
+            return Evaluation(isDownBehindMobile = false)
+        }
+        // Only applies when the phone is still online on mobile data behind an unvalidated Wi-Fi link.
+        if (current.isWifiConnected || !current.isValidated) {
+            return Evaluation(isDownBehindMobile = false)
+        }
+        // Previously validated in this session -> real outage, report straight away.
+        if (wifiHandle in validatedHandles) {
+            return Evaluation(isDownBehindMobile = true)
+        }
+        // Freshly joined Wi-Fi -> wait graceMs (30s) and schedule at most one re-check.
+        val firstSeen = firstUnvalidatedAtMs.getOrPut(wifiHandle) { elapsedMs }
+        val waited = (elapsedMs - firstSeen).coerceAtLeast(0L)
+        if (waited >= graceMs) {
+            recheckScheduledHandles.remove(wifiHandle)
+            return Evaluation(isDownBehindMobile = true)
+        }
+        val shouldSchedule = if (isScheduledRecheck) {
+            recheckScheduledHandles.add(wifiHandle)
+            true
+        } else {
+            recheckScheduledHandles.add(wifiHandle)
+        }
+        return Evaluation(
+            isDownBehindMobile = false,
+            scheduleRecheckForHandle = if (shouldSchedule) wifiHandle else null,
+            recheckDelayMs = if (shouldSchedule) (graceMs - waited).coerceAtLeast(1L) else 0L
+        )
+    }
+}
+
+data class OutageOrigin(
+    val transport: OutageOriginTransport,
+    val gatewayIp: String? = null,
+    val wifiSsid: String? = null
+)
+
+internal object OutageRecoveryEvaluator {
+
+    private fun hasWifi(net: NetworkContextInfo): Boolean =
+        net.transportLabel.contains("Wi-Fi", ignoreCase = true)
+
+    private fun hasEthernet(net: NetworkContextInfo): Boolean =
+        net.transportLabel.contains("Ethernet", ignoreCase = true)
+
+    private fun hasMobileData(net: NetworkContextInfo): Boolean =
+        net.transportLabel.contains("Mobile Data", ignoreCase = true) ||
+            net.transportLabel.contains("Cellular", ignoreCase = true)
+
+    fun originOnStart(
+        previous: NetworkContextInfo,
+        current: NetworkContextInfo,
+        wifiState: NetworkMonitorService.WifiState,
+        wifiGateway: String?,
+        downBehindMobile: Boolean
+    ): OutageOrigin {
+        if (downBehindMobile) {
+            return OutageOrigin(
+                transport = OutageOriginTransport.WIFI,
+                gatewayIp = wifiGateway ?: previous.gatewayIp,
+                wifiSsid = previous.wifiSsid ?: current.wifiSsid
+            )
+        }
+        return when {
+            hasEthernet(previous) -> OutageOrigin(
+                transport = OutageOriginTransport.ETHERNET,
+                gatewayIp = previous.gatewayIp ?: current.gatewayIp
+            )
+            hasWifi(previous) -> OutageOrigin(
+                transport = OutageOriginTransport.WIFI,
+                gatewayIp = wifiGateway ?: previous.gatewayIp ?: current.gatewayIp,
+                wifiSsid = previous.wifiSsid ?: current.wifiSsid
+            )
+            hasMobileData(previous) -> OutageOrigin(
+                transport = OutageOriginTransport.MOBILE_DATA
+            )
+            previous.isWifiConnected && wifiState != NetworkMonitorService.WifiState.ABSENT -> OutageOrigin(
+                transport = OutageOriginTransport.WIFI,
+                gatewayIp = wifiGateway ?: previous.gatewayIp ?: current.gatewayIp,
+                wifiSsid = previous.wifiSsid ?: current.wifiSsid
+            )
+            else -> OutageOrigin(
+                transport = OutageOriginTransport.OTHER,
+                gatewayIp = previous.gatewayIp ?: current.gatewayIp
+            )
+        }
+    }
+
+    fun originWhenStartedOffline(
+        initialNet: NetworkContextInfo,
+        wifiState: NetworkMonitorService.WifiState,
+        wifiGateway: String?,
+        downBehindMobile: Boolean
+    ): OutageOrigin = when {
+        downBehindMobile || hasWifi(initialNet) || wifiState == NetworkMonitorService.WifiState.NO_INTERNET -> OutageOrigin(
+            transport = OutageOriginTransport.WIFI,
+            gatewayIp = wifiGateway ?: initialNet.gatewayIp,
+            wifiSsid = initialNet.wifiSsid
+        )
+        hasEthernet(initialNet) -> OutageOrigin(
+            transport = OutageOriginTransport.ETHERNET,
+            gatewayIp = initialNet.gatewayIp
+        )
+        hasMobileData(initialNet) -> OutageOrigin(
+            transport = OutageOriginTransport.MOBILE_DATA
+        )
+        initialNet.isWifiConnected -> OutageOrigin(
+            transport = OutageOriginTransport.WIFI,
+            gatewayIp = wifiGateway ?: initialNet.gatewayIp,
+            wifiSsid = initialNet.wifiSsid
+        )
+        else -> OutageOrigin(
+            transport = OutageOriginTransport.OTHER,
+            gatewayIp = initialNet.gatewayIp
+        )
+    }
+
+    /**
+     * Decides CONFIRMED_RECOVERY vs NETWORK_SWITCHED strictly from how the outage started ([origin]),
+     * never from the last transient snapshot before connectivity returned.
+     */
+    fun evaluateRecoveryOutcome(
+        origin: OutageOrigin,
+        current: NetworkContextInfo,
+        wifiState: NetworkMonitorService.WifiState,
+        wifiGateway: String?
+    ): OutageOutcome {
+        return when (origin.transport) {
+            OutageOriginTransport.WIFI -> {
+                val wifiValidated = wifiState == NetworkMonitorService.WifiState.ONLINE
+                if (!wifiValidated) return OutageOutcome.NETWORK_SWITCHED
+                if (origin.wifiSsid != null && current.wifiSsid != null && origin.wifiSsid != current.wifiSsid) {
+                    return OutageOutcome.NETWORK_SWITCHED
+                }
+                val gwNow = wifiGateway ?: if (hasWifi(current) || current.isWifiConnected) current.gatewayIp else null
+                val sameGateway = if (origin.gatewayIp != null) {
+                    gwNow != null && gwNow == origin.gatewayIp
+                } else {
+                    true
+                }
+                if (sameGateway) OutageOutcome.CONFIRMED_RECOVERY else OutageOutcome.NETWORK_SWITCHED
+            }
+            OutageOriginTransport.MOBILE_DATA -> {
+                val mobileValidated = hasMobileData(current) && !hasWifi(current) && !hasEthernet(current) && current.isValidated
+                if (mobileValidated) OutageOutcome.CONFIRMED_RECOVERY else OutageOutcome.NETWORK_SWITCHED
+            }
+            OutageOriginTransport.ETHERNET -> {
+                val ethValidated = hasEthernet(current) && current.isValidated
+                if (!ethValidated) return OutageOutcome.NETWORK_SWITCHED
+                val sameGateway = origin.gatewayIp == null || current.gatewayIp == null || origin.gatewayIp == current.gatewayIp
+                if (sameGateway) OutageOutcome.CONFIRMED_RECOVERY else OutageOutcome.NETWORK_SWITCHED
+            }
+            OutageOriginTransport.OTHER -> {
+                if (!current.isValidated || current.transportLabel == "None") return OutageOutcome.NETWORK_SWITCHED
+                val sameGateway = origin.gatewayIp == null || current.gatewayIp == null || origin.gatewayIp == current.gatewayIp
+                if (sameGateway) OutageOutcome.CONFIRMED_RECOVERY else OutageOutcome.NETWORK_SWITCHED
+            }
+        }
     }
 }

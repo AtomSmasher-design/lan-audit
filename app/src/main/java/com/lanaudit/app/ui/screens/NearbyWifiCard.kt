@@ -20,7 +20,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
-internal data class Radio(val name: String, val mhz: Int, val level: Int, val seen: Long, val connected: Boolean, val kind: WifiKind = WifiKind.OTHER, val exact: Boolean = false)
+internal data class Radio(val name: String, val mhz: Int, val level: Int, val seen: Long, val connected: Boolean, val kind: WifiKind = WifiKind.OTHER, val exact: Boolean = false, val bssid: String? = null)
 internal fun radioName(raw: String?): String = raw?.filterNot { it.isISOControl() || it in '\u202a'..'\u202e' || it in '\u2066'..'\u2069' }
     ?.takeIf { it.isNotBlank() && it != "<unknown ssid>" } ?: "Hidden network"
 internal fun orderRadios(rows: List<Radio>) = rows.sortedWith(compareByDescending<Radio> { it.connected }.thenByDescending { it.level })
@@ -31,14 +31,25 @@ private fun readRadios(wifi: WifiManager, bssid: String?): List<Radio>? = try {
         val label = if (Build.VERSION.SDK_INT >= 33) row.wifiSsid?.toString()?.removeSurrounding("\"") else row.SSID
         Radio(radioName(label), row.frequency, row.level, row.timestamp / 1000,
             !bssid.isNullOrBlank() && row.BSSID.equals(bssid, true),
-            if (Build.VERSION.SDK_INT >= 33) wifiKind(row.securityTypes.toSet()) else WifiKind.OTHER,
-            Build.VERSION.SDK_INT >= 33 && row.wifiSsid?.bytes?.contentEquals(label?.toByteArray()) == true && exactName(label))
+            if (Build.VERSION.SDK_INT >= 33) wifiKind(row.securityTypes.toSet()) else wifiKindFromCapabilities(row.capabilities),
+            if (Build.VERSION.SDK_INT >= 33) {
+                row.wifiSsid?.bytes?.contentEquals(label?.toByteArray()) == true && exactName(label)
+            } else {
+                exactName(label)
+            }, row.BSSID)
     })
 } catch (_: SecurityException) { null } catch (_: RuntimeException) { null }
 
 @Suppress("DEPRECATION", "MissingPermission")
 @Composable
-internal fun NearbyWifiCard(granted: Boolean, bssid: String?, request: () -> Unit) {
+internal fun NearbyWifiCard(
+    granted: Boolean,
+    bssid: String?,
+    request: () -> Unit,
+    onBeforeExternalLaunch: () -> Unit = {},
+    makerRevision: Int = 0,
+    onSearchMakers: (List<String>) -> Unit = {}
+) {
     val context = LocalContext.current.applicationContext
     val wifi = remember { context.getSystemService(Context.WIFI_SERVICE) as? WifiManager }
     var rows by remember(granted, bssid) { mutableStateOf<List<Radio>>(emptyList()) }
@@ -50,20 +61,26 @@ internal fun NearbyWifiCard(granted: Boolean, bssid: String?, request: () -> Uni
     var message by remember { mutableStateOf("") }
     var resumed by remember { mutableIntStateOf(0) }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { trigger = 0; resumed++ }
-    WifiJoin(selected, { selected = null }, { message = it })
+    LaunchedEffect(rows) {
+        val addresses = rows.mapNotNull { row -> row.bssid?.let(com.lanaudit.app.data.OuiDatabase::accessPointBase) }.distinct()
+        if (addresses.isNotEmpty()) onSearchMakers(addresses)
+    }
+    WifiJoin(selected, { selected = null }, { message = it }, onBeforeExternalLaunch)
     LaunchedEffect(granted, bssid, trigger, resumed) {
         if (!granted || wifi == null) return@LaunchedEffect
         busy = true
         try {
+            val locationOn = com.lanaudit.app.network.NetworkInfoProvider.isSystemLocationEnabled(context)
             val cached = withContext(Dispatchers.IO) { readRadios(wifi, wifi.connectionInfo?.bssid ?: bssid) }
             rows = cached.orEmpty()
             status = when {
                 !wifi.isWifiEnabled -> "Wi-Fi is off. Results may be from an earlier scan."
+                !locationOn -> "System Location is turned off. Enable Location in Android quick settings to scan nearby Wi-Fi."
                 cached == null -> "Android withheld results. Check precise location access and the Location switch."
                 rows.isEmpty() -> "No results yet. Tap Scan nearby Wi-Fi."
                 else -> "Latest results supplied by Android."
             }
-            if (trigger == 0 || !wifi.isWifiEnabled || cached == null) return@LaunchedEffect
+            if (trigger == 0 || !wifi.isWifiEnabled || !locationOn || cached == null) return@LaunchedEffect
             val before = SystemClock.elapsedRealtime()
             val accepted = withContext(Dispatchers.IO) { runCatching { wifi.startScan() }.getOrDefault(false) }
             if (!accepted) {
@@ -73,7 +90,7 @@ internal fun NearbyWifiCard(granted: Boolean, bssid: String?, request: () -> Uni
             status = "Waiting for fresh Wi-Fi results…"
             repeat(6) {
                 delay(1500)
-                val latest = withContext(Dispatchers.IO) { readRadios(wifi, bssid) }
+                val latest = withContext(Dispatchers.IO) { readRadios(wifi, wifi.connectionInfo?.bssid ?: bssid) }
                 if (latest == null) {
                     rows = emptyList()
                     status = "Access unavailable. Check Location and app permissions."
@@ -114,6 +131,12 @@ internal fun NearbyWifiCard(granted: Boolean, bssid: String?, request: () -> Uni
                         }.padding(vertical = 8.dp)) {
                         Text(row.name, color = if (row.connected) AuditColors.Cyan else AuditColors.TextPrimary,
                             style = MaterialTheme.typography.titleSmall)
+                        val maker = remember(row.bssid, makerRevision) { com.lanaudit.app.data.OuiDatabase.accessPointMaker(row.bssid) }
+                        Text("Manufacturer: " + when {
+                            maker == null -> "not identified"
+                            maker.second -> "probably ${maker.first}"
+                            else -> maker.first
+                        }, style = MaterialTheme.typography.bodySmall, color = AuditColors.TextPrimary)
                         Text(if (row.connected) "Manage Wi-Fi ›" else "Connect ›", color = AuditColors.Cyan)
                         val channel = SignalDiagnosticsMath.frequencyToChannel(row.mhz)?.toString() ?: "?"
                         val band = SignalDiagnosticsMath.frequencyToBandLabel(row.mhz)

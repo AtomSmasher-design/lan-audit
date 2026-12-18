@@ -51,11 +51,7 @@ fun GatewayCard(
 ) {
     val webTitle = gateway.openPorts.firstNotNullOfOrNull { it.httpTitle }
     val httpBanner = gateway.openPorts.firstNotNullOfOrNull { it.banner }
-    val modelGuess = listOfNotNull(
-        gateway.ssdpInfo?.manufacturer ?: gateway.vendor,
-        gateway.ssdpInfo?.modelName ?: gateway.ssdpInfo?.friendlyName,
-        webTitle?.takeIf { it.length <= 42 }
-    ).distinct().joinToString(" • ").ifBlank { "Router / Local Gateway" }
+    val hardware = com.lanaudit.app.model.InventoryNames.gatewayHardwareSummary(gateway)
 
     val preferredAdminUrl = buildString {
         val openPorts = gateway.openPorts.map { it.port }.toSet()
@@ -133,11 +129,24 @@ fun GatewayCard(
             Spacer(Modifier.height(10.dp))
 
             Text(
-                text = modelGuess,
+                text = hardware.headline,
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.Medium,
                 color = AuditColors.TextPrimary
             )
+
+            val secondaryLines = listOfNotNull(
+                hardware.friendlyName?.let { "UPnP name: $it" },
+                webTitle?.takeIf { it.length <= 48 }?.let { "Web UI: $it" }
+            )
+            if (secondaryLines.isNotEmpty()) {
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = secondaryLines.joinToString("  •  "),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AuditColors.TextSecondary
+                )
+            }
 
             val metaParts = listOfNotNull(
                 gateway.mac?.let { "MAC $it" },
@@ -161,7 +170,7 @@ fun GatewayCard(
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 network.wifiSecurityLabel?.let { sec ->
-                    val weak = sec.contains("Open", true) || sec.contains("WEP", true)
+                    val weak = (sec.contains("Open", true) && !sec.contains("Enhanced", true)) || sec.contains("WEP", true)
                     StatusPill(
                         text = "Wi-Fi: $sec",
                         fg = if (weak) AuditColors.Coral else AuditColors.Emerald,

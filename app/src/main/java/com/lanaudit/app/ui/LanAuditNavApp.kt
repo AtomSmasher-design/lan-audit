@@ -31,6 +31,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -130,6 +131,32 @@ fun LanAuditNavApp(
         }
     }
 
+    if (uiState.askManufacturerSearch && !uiState.scanProgress.isScanning) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { viewModel.setManufacturerSearch(false) },
+            containerColor = AuditColors.Surface,
+            title = { Text("Search manufacturers online?", color = AuditColors.TextPrimary) },
+            text = {
+                Text(
+                    "LAN Audit can look up who made each device automatically, using maclookup.app. It sends only the maker part " +
+                        "of each MAC address (the first 6 to 9 of 12 characters). That site also sees your internet address, as any " +
+                        "website does. Full MAC addresses, device names and Wi-Fi names are never sent.\n\n" +
+                        "Turning this on lifts the master block in Settings. Other online checks stay off. Without it, the built-in " +
+                        "manufacturer list is still used.",
+                    color = AuditColors.TextSecondary
+                )
+            },
+            confirmButton = {
+                androidx.compose.material3.TextButton(onClick = { viewModel.setManufacturerSearch(true) }) { Text("Turn on") }
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(onClick = { viewModel.setManufacturerSearch(false) }) {
+                    Text("No thanks", color = AuditColors.TextSecondary)
+                }
+            }
+        )
+    }
+
     when (val sec = uiState.secondaryScreen) {
         is SecondaryScreen.DeviceDetail -> {
             val device = uiState.selectedDevice
@@ -152,7 +179,7 @@ fun LanAuditNavApp(
                         viewModel.updateDeviceProfileDetails(device, label, owner, room, notes)
                     },
                     onDeleteDeviceHistory = { viewModel.deleteDeviceHistory(device) },
-                    devicePulse = remember(device, uiState.history, uiState.network, uiState.activeProfileId) { viewModel.computeDevicePulse(device) }
+                    devicePulse = remember(device, uiState.history, uiState.listNetwork, uiState.activeProfile) { viewModel.computeDevicePulse(device) }
                 )
                 return
             }
@@ -186,7 +213,7 @@ fun LanAuditNavApp(
                 onDeleteProfile = { id -> viewModel.deleteProfile(id) },
                 onResolveAmbiguous = { currId, baseId -> viewModel.resolveAmbiguousMatch(currId, baseId) },
                 onMarkTrust = { dev, trust -> viewModel.updateDeviceTrust(dev, trust) },
-                onOpenDevice = { dev -> viewModel.openDeviceDetail(dev.id) }
+                onOpenDevice = { dev -> viewModel.openDeviceDetail(dev) }
             )
             return
         }
@@ -433,6 +460,7 @@ fun LanAuditNavApp(
                 onStopMonitoring = { viewModel.stopMonitoring() },
                 onUpdateMonitoringSettings = { viewModel.updateMonitoringSettings(it) },
                 onUpdatePrivacySettings = { viewModel.updatePrivacySettings(it) },
+                onSetManufacturerSearch = { viewModel.setManufacturerSearch(it) },
                 onLockNow = { viewModel.lockNow() },
                 onEnableMemoryOnlyMode = { viewModel.enableTemporaryMemoryOnlyMode() },
                 onRetryEncryptedPersistence = { viewModel.retryEncryptedPersistence() },
@@ -442,6 +470,33 @@ fun LanAuditNavApp(
             return
         }
         null -> Unit
+    }
+
+    var shareChoice by remember { mutableStateOf<ShareChoice?>(null) }
+    shareChoice?.let { choice ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { shareChoice = null },
+            containerColor = AuditColors.Surface,
+            title = { Text("Share summary", color = AuditColors.TextPrimary) },
+            text = {
+                Text(
+                    "Redacted hides addresses, names and your Wi-Fi name, so it is the one to post publicly. Full includes them.",
+                    color = AuditColors.TextSecondary
+                )
+            },
+            confirmButton = {
+                androidx.compose.material3.TextButton(onClick = {
+                    shareChoice = null
+                    onShareSummary(viewModel.buildRedactedSummary(choice.historyEntry))
+                }) { Text("Share redacted") }
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(onClick = {
+                    shareChoice = null
+                    onShareSummary(viewModel.buildSummaryReport(choice.historyEntry))
+                }) { Text("Share full", color = AuditColors.TextSecondary) }
+            }
+        )
     }
 
     val tabTitles = listOf("LAN Audit", "Devices", "Diagnostics", "History", "More")
@@ -474,7 +529,7 @@ fun LanAuditNavApp(
                             if (uiState.devices.isEmpty()) {
                                 viewModel.showMessage("Run an audit or import a client list first to share a summary.")
                             } else {
-                                onShareSummary(viewModel.buildSummaryReport())
+                                shareChoice = ShareChoice(uiState.loadedHistoryEntry)
                             }
                         }
                     ) {
@@ -488,7 +543,7 @@ fun LanAuditNavApp(
                 val items = listOf(
                     Triple(0, "Home", Icons.Rounded.Home),
                     Triple(1, "Devices", Icons.Rounded.Devices),
-                    Triple(2, "Diagnostics", Icons.Rounded.NetworkCheck),
+                    Triple(2, "Diagnose", Icons.Rounded.NetworkCheck),
                     Triple(3, "History", Icons.Rounded.History),
                     Triple(4, "More", Icons.Rounded.Apps)
                 )
@@ -538,7 +593,7 @@ fun LanAuditNavApp(
                 },
                 onOpenCustomiseDashboard = { viewModel.openSecondaryScreen(SecondaryScreen.Settings) },
                 onToggleCardCollapsed = { viewModel.toggleDashboardCardCollapsed(it) },
-                onDeviceClick = { viewModel.openDeviceDetail(it.id) },
+                onDeviceClick = { viewModel.openDeviceDetail(it) },
                 onToggleFavorite = { viewModel.toggleFavorite(it) },
                 onOpenRouterAdmin = onOpenUrl,
                 onTestMac = viewModel::testShizukuLookup,
@@ -555,7 +610,7 @@ fun LanAuditNavApp(
                 onSelectFilter = { viewModel.selectFilter(it) },
                 onSelectSort = { viewModel.selectSortOption(it) },
                 onSearchChange = { viewModel.updateSearchQuery(it) },
-                onDeviceClick = { viewModel.openDeviceDetail(it.id) },
+                onDeviceClick = { viewModel.openDeviceDetail(it) },
                 onToggleFavorite = { viewModel.toggleFavorite(it) },
                 onStartScan = { viewModel.startScan(false) },
                 onOpenImportDialog = { viewModel.setShowImportDialog(true) },
@@ -576,7 +631,7 @@ fun LanAuditNavApp(
                 onRecordRoomSample = { survey, room -> viewModel.recordRoomSignalSample(survey, room) },
                 onDeleteRoomSample = { viewModel.deleteSignalSurvey(it) },
                 onRunOnlineCheck = { viewModel.runOptionalOnlineDiagnostic(it) },
-                onOpenDevice = { viewModel.openDeviceDetail(it.id) },
+                onOpenDevice = { viewModel.openDeviceDetail(it) },
                 onOpenWifiHeatmap = { viewModel.openSecondaryScreen(SecondaryScreen.WifiSurveyHeatmap) },
                 onOpenVpnCentre = { viewModel.openSecondaryScreen(SecondaryScreen.VpnPrivacyCentre) },
                 onOpenHelpArticle = { artId -> viewModel.openSecondaryScreen(SecondaryScreen.OfflineHelp(artId)) },
@@ -588,8 +643,10 @@ fun LanAuditNavApp(
                     }
                 },
                 onOpenIncidentRecorder = { viewModel.openSecondaryScreen(SecondaryScreen.IncidentRecorder) },
+                onBeforeExternalLaunch = { viewModel.markLaunchingExternalPicker() },
                 modifier = Modifier.padding(innerPadding),
-                initialSubTab = diagnosticsInitialSubTab
+                initialSubTab = diagnosticsInitialSubTab,
+                onSearchMakers = { viewModel.searchNearbyManufacturers(it) }
             )
             3 -> HistoryScreen(
                 uiState = uiState,
@@ -598,7 +655,7 @@ fun LanAuditNavApp(
                     viewModel.loadHistorySnapshot(entry)
                     currentTab = 1
                 },
-                onExportSnapshot = { entry -> onShareSummary(viewModel.buildSummaryReport(entry.devices)) },
+                onExportSnapshot = { entry -> shareChoice = ShareChoice(entry) },
                 onCompareTwoAudits = { idA, idB -> viewModel.openSecondaryScreen(SecondaryScreen.AuditCompare(idA, idB)) },
                 onDeleteSnapshot = { viewModel.deleteHistoryEntry(it) },
                 onClearHistory = { viewModel.clearHistory() },
@@ -638,3 +695,6 @@ fun LanAuditNavApp(
         )
     }
 }
+
+/** Saved audit to share, or null for the current live audit. */
+private data class ShareChoice(val historyEntry: com.lanaudit.app.model.ScanHistoryEntry?)

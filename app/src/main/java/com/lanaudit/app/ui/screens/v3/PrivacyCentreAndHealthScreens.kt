@@ -73,7 +73,7 @@ private data class PermissionExplainer(
 )
 
 private val LAN_AUDIT_PERMISSIONS = listOf(
-    PermissionExplainer("INTERNET", "Core", "Used strictly for local private-LAN port/banner/mDNS/SSDP inspection and explicitly opt-in external diagnostics (disabled by default). Zero telemetry."),
+    PermissionExplainer("INTERNET", "Core", "Used strictly for local private-LAN port/banner/mDNS/SSDP inspection, the manufacturer search you can switch off in Settings, and opt-in external diagnostics (disabled by default). Zero telemetry."),
     PermissionExplainer("ACCESS_NETWORK_STATE", "Core", "Reads active transport (Wi-Fi/Cellular/VPN), IPv4/IPv6 routes, gateway IP, DNS servers, Private DNS, and Android validation state."),
     PermissionExplainer("ACCESS_WIFI_STATE", "Core", "Reads local Wi-Fi signal strength (RSSI), frequency, link speed, and security mode."),
     PermissionExplainer("CHANGE_WIFI_MULTICAST_STATE", "Core", "Allows receiving local mDNS and SSDP discovery replies on your own LAN during an active audit."),
@@ -135,6 +135,7 @@ fun PrivacyCentreScreen(
                     V3KeyVal("Passive Monitoring", if (uiState.isMonitoringRunning) "Active (User Enabled)" else "Stopped (Off by default)")
                     V3KeyVal("Lock-Screen Notifications", "Privacy-safe generic text only")
                     V3KeyVal("Optional Internet Checks", if (uiState.privacySettings.masterBlockAllExternalChecks) "Blocked by Master Kill-Switch (Strict Offline)" else if (uiState.privacySettings.onlineDiagnosticsEnabled) "Opted in by user (Explicit action only)" else "Disabled (Offline mode)")
+                    V3KeyVal("Online Manufacturer Search", if (uiState.privacySettings.manufacturerSearchActive) "On (MAC prefix only, maclookup.app)" else "Off")
                     V3KeyVal("Last Verified Backup", uiState.lastBackupVerifiedEpochMs?.let { fmt.format(Date(it)) } ?: uiState.lastBackupDeliveryState.displayLabel)
                     V3KeyVal("Last Written Backup", uiState.lastBackupWrittenEpochMs?.let { fmt.format(Date(it)) } ?: "Never")
                     V3KeyVal("Last Verified DB Write", uiState.lastSuccessfulSaveEpochMs?.let { fmt.format(Date(it)) } ?: "Not recorded yet")
@@ -328,7 +329,7 @@ fun AppHealthSelfTestScreen(
                     V3KeyVal("First Installed", pkgInfo?.firstInstallTime?.let { fmt.format(Date(it)) } ?: "Unavailable")
                     V3KeyVal("Last Updated", pkgInfo?.lastUpdateTime?.let { fmt.format(Date(it)) } ?: "Unavailable")
                     V3KeyVal("Android Runtime", "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
-                    V3KeyVal("Database Schema / Integrity", "Schema v5 • ${uiState.storageHealth.name}")
+                    V3KeyVal("Database Schema / Integrity", "Schema v${com.lanaudit.app.data.BackupRestoreEngine.MAX_SUPPORTED_SCHEMA_VERSION} • ${uiState.storageHealth.name}")
                     V3KeyVal("Backup Format Compatibility", "Reads LAB2, LAB3 & Portable LAB4 (with attachments)")
                     V3KeyVal("Last Verified Backup", uiState.lastBackupVerifiedEpochMs?.let { fmt.format(Date(it)) } ?: uiState.lastBackupDeliveryState.displayLabel)
                     V3KeyVal("External Diagnostics Policy", if (uiState.privacySettings.masterBlockAllExternalChecks) "Master Blocked (Offline-Only)" else if (uiState.privacySettings.onlineDiagnosticsEnabled) "User Opt-In Active" else "Off by Default")
@@ -399,9 +400,10 @@ fun AppHealthSelfTestScreen(
                             )
                             Spacer(Modifier.width(10.dp))
                             Column(modifier = Modifier.weight(1f)) {
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                    Text(check.name, style = MaterialTheme.typography.titleSmall, color = AuditColors.TextPrimary)
-                                    Text("${check.durationMs} ms", style = MaterialTheme.typography.labelSmall, color = AuditColors.TextMuted)
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                    Text(check.name, style = MaterialTheme.typography.titleSmall, color = AuditColors.TextPrimary, modifier = Modifier.weight(1f))
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("${check.durationMs} ms", style = MaterialTheme.typography.labelSmall, color = AuditColors.TextMuted, maxLines = 1, softWrap = false)
                                 }
                                 Text(check.detail, style = MaterialTheme.typography.bodySmall, color = AuditColors.TextSecondary)
                             }

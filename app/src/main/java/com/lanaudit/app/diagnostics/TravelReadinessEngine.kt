@@ -138,14 +138,16 @@ object TravelReadinessEngine {
         )
 
         // 6. Master External Diagnostic Kill-Switch
-        val killOn = privacySettings.masterBlockAllExternalChecks || !privacySettings.onlineDiagnosticsEnabled
+        val killOn = privacySettings.masterBlockAllExternalChecks ||
+            (!privacySettings.onlineDiagnosticsEnabled && !privacySettings.manufacturerSearchActive)
         checks += TravelReadinessCheck(
             id = "tr_killswitch",
             title = "Offline-Strict Diagnostic Posture",
             passed = killOn,
             warningOnly = !killOn,
-            statusLabel = if (privacySettings.masterBlockAllExternalChecks) "Master Kill-Switch ON" else if (!privacySettings.onlineDiagnosticsEnabled) "Online Tests Off" else "Online Tests Armed",
-            detail = "LAN Audit keeps all external diagnostic checks disabled unless explicitly enabled by you.",
+            statusLabel = if (privacySettings.masterBlockAllExternalChecks) "Master Kill-Switch ON" else if (privacySettings.onlineDiagnosticsEnabled) "Online Tests Armed" else if (privacySettings.manufacturerSearchActive) "Manufacturer Search On" else "Online Tests Off",
+            detail = if (privacySettings.manufacturerSearchActive) "Manufacturer search sends MAC prefixes only. Switch it off in Settings for a fully offline app." else
+                "LAN Audit keeps all external diagnostic checks disabled unless explicitly enabled by you.",
             destination = BriefingDestination.PRIVACY_CENTRE
         )
 

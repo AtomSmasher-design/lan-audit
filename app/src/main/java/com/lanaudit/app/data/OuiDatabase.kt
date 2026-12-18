@@ -19,8 +19,8 @@ data class OuiDatabaseMetadata(
 
 /**
  * Offline IEEE registry with curated hints for some device categories.
- * All matching takes place strictly locally on-device; MAC addresses are never transmitted
- * to any external API. OUI indicates the network interface manufacturer and does not
+ * Matching here is local. [online] holds answers from the separate, switchable manufacturer search
+ * (MakerSearch), which fills gaps and never sends a full MAC address. OUI indicates the network interface manufacturer and does not
  * guarantee an exact end-product model.
  */
 object OuiDatabase {
@@ -243,16 +243,67 @@ object OuiDatabase {
         )
     }
 
+    /** Answers from the online manufacturer search, keyed by the prefix that was sent. */
+    @Volatile
+    var online: Map<String, com.lanaudit.app.model.OnlineMaker> = emptyMap()
+
+    /** True when IEEE splits this 6-character range between several makers, so a longer prefix is needed. */
+    fun isSharedRange(prefix6: String): Boolean =
+        prefix6 in sharedRanges || isRegistryPlaceholder(registry[prefix6]) || isRegistryPlaceholder(online[prefix6]?.maker)
+
+    private val sharedRanges by lazy { registry.keys.filter { it.length > 6 }.mapTo(HashSet()) { it.take(6) } }
+
+    fun isRegistryPlaceholder(owner: String?): Boolean =
+        owner?.startsWith("IEEE Registration Authority", true) == true
+
+    /** True when the built-in offline IEEE registry (`lan-vendors.tsv`) already resolves this MAC. */
+    fun hasBuiltIn(mac: String?): Boolean {
+        val hex = normalizeMac(mac ?: return false)?.replace(":", "") ?: return false
+        if ((hex.take(2).toInt(16) and 3) != 0 || hex == "000000000000") return false
+        val owner = registry[hex.take(9)] ?: registry[hex.take(7)]
+            ?: registry[hex.take(6)]?.takeUnless { isRegistryPlaceholder(it) }
+        return owner != null
+    }
+
+    /** What the online search said about this address, or null if it has not been searched. */
+    fun onlineAnswer(mac: String?): com.lanaudit.app.model.OnlineMaker? {
+        val hex = normalizeMac(mac ?: return null)?.replace(":", "") ?: return null
+        return online[hex.take(9)] ?: online[hex.take(6)]?.takeUnless { isRegistryPlaceholder(it.maker) }
+    }
+
+    /**
+     * Maker of a Wi-Fi access point. Many routers make extra network addresses by setting the "private" bit on
+     * their real one, so the original maker can be worked out by clearing it. The flag is true for that guess.
+     */
+    fun accessPointMaker(bssid: String?): Pair<String, Boolean>? {
+        val mac = normalizeMac(bssid ?: return null) ?: return null
+        if (!isLocallyAdministered(mac)) return lookup(mac)?.vendor?.let { it to false }
+        return lookup(accessPointBase(mac))?.vendor?.let { it to true }
+    }
+
+    fun accessPointBase(bssid: String): String? {
+        val mac = normalizeMac(bssid) ?: return null
+        if (!isLocallyAdministered(mac)) return mac
+        return "%02X".format(mac.take(2).toInt(16) and 0xFD) + mac.drop(2)
+    }
+
+    /** Pre-warms the offline IEEE vendor registry off the main thread at app startup. */
+    fun prewarm() {
+        registry.size
+    }
+
     fun lookup(mac: String?): OuiEntry? {
         val normal = normalizeMac(mac ?: return null) ?: return null
         if (isLocallyAdministered(normal)) return OuiEntry("Private / Randomised MAC")
         val hex = normal.replace(":", "")
         if ((hex.take(2).toInt(16) and 1) != 0 || hex == "000000000000") return null
         val hint = entries[normal.take(8)]
-        val owner = registry[hex.take(9)] ?: registry[hex.take(7)] ?: registry[hex.take(6)]
+        val owner = registry[hex.take(9)] ?: registry[hex.take(7)]
+            ?: registry[hex.take(6)]?.takeUnless { isRegistryPlaceholder(it) }
+            ?: onlineAnswer(normal)?.maker
             ?: return if (registry.isEmpty()) hint else null
         val name = owner.lowercase()
-        return when {
+        val base = when {
             name.startsWith("tp-link") || name.startsWith("tplink") -> OuiEntry("TP-Link")
             name.startsWith("huawei ") -> OuiEntry("Huawei")
             name.startsWith("wyze labs") -> OuiEntry("Wyze Labs", DeviceCategory.CAMERA, "Wyze")
@@ -262,8 +313,18 @@ object OuiDatabase {
             name.startsWith("samsung electronics") -> OuiEntry("Samsung")
             name.startsWith("xiaomi ") -> OuiEntry("Xiaomi")
             name.startsWith("intel ") -> OuiEntry("Intel")
-            hint != null && hint.cameraBrandHint != null && name.contains(hint.cameraBrandHint.lowercase()) -> hint
             else -> OuiEntry(owner)
+        }
+        // Preserve curated camera-brand hints (e.g. Eufy/Anker, Blink/Immedia, Lorex/FLIR, Hikvision, Dahua)
+        // even when the IEEE legal registrant string differs from the consumer camera brand name.
+        // The manufacturer shown stays the registered one; the brand hint only marks a possible camera.
+        return if (base.cameraBrandHint == null && hint?.cameraBrandHint != null) {
+            base.copy(
+                categoryHint = hint.categoryHint,
+                cameraBrandHint = hint.cameraBrandHint
+            )
+        } else {
+            base
         }
     }
 

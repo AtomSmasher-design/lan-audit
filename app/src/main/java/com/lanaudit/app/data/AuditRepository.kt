@@ -9,7 +9,9 @@ import com.lanaudit.app.model.BackupDeliveryState
 import com.lanaudit.app.model.BatterySourceItem
 import com.lanaudit.app.model.BroadbandAccount
 import com.lanaudit.app.model.DashboardPreferences
+import com.lanaudit.app.model.DeviceInfo
 import com.lanaudit.app.model.DeviceUserPrefs
+import com.lanaudit.app.model.IdentityMemory
 import com.lanaudit.app.model.FaultFinderReport
 import com.lanaudit.app.model.GatewayLatencyResult
 import com.lanaudit.app.model.HeatmapPoint
@@ -64,7 +66,7 @@ import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 interface AtomicFileBackend {
     fun exists(file: File): Boolean
@@ -204,6 +206,8 @@ class AuditRepository(
     private val restoreJournalFile = File(storageDir, "restore_txn.journal")
     private val legacyV1File = File(storageDir, "lan_audit_store.json")
     private val quarantinedFile = File(storageDir, "lan_audit_store_v2.quarantined.bak")
+    /** There from the moment a full delete starts until nothing is left, so a half-finished one is never mistaken for data. */
+    private val wipeMarkerFile = File(storageDir, "wipe_pending")
     val attachmentStore = EncryptedAttachmentStore(storageDir, crypto)
     private val mutex = Mutex()
 
@@ -219,7 +223,16 @@ class AuditRepository(
      * session to drain/cancel before destructive resets or restores proceed.
      */
     suspend fun invalidateAndDrainMonitoring() {
-        destructiveEpochCounter.incrementAndGet()
+        endSessions()
+        drainMonitoring()
+    }
+
+    private fun endSessions() {
+        epochs.updateAndGet { Epochs(current = it.current + 1, reset = it.current + 1) }
+    }
+
+    /** Never call this while holding [mutex]: a monitoring check can hold the hook's lock while it waits for the store. */
+    private suspend fun drainMonitoring() {
         monitoringDrainHook?.let { hook -> runCatching { hook() } }
     }
 
@@ -230,12 +243,25 @@ class AuditRepository(
     }
 
     private var cachedStore: PersistedAuditStore? = null
+    private var durableStoreLoaded: Boolean = false
+    private var lastLoadFailed: Boolean = false
     private var memoryOverlayStore: PersistedAuditStore? = null
+    private var memoryOverlayDirty: Boolean = false
+    private var memoryOverlayBasedOnDurableStore: Boolean = false
 
-    private val destructiveEpochCounter = AtomicLong(1L)
+    /** A full delete could not remove everything. Nothing is read from or saved over the leftovers until it has finished. */
+    private var wipePending = false
+
+    /** [reset] is the epoch of the last reset or restore. Any later epoch only means another saved network was chosen. */
+    private data class Epochs(val current: Long, val reset: Long)
+    private val epochs = AtomicReference(Epochs(current = 1L, reset = 1L))
     private var revisionCounter: Long = 0L
 
-    val currentEpoch: Long get() = destructiveEpochCounter.get()
+    val currentEpoch: Long get() = epochs.get().current
+
+    /** The epoch to use now for a session begun at epoch [started], or null when a reset or restore has ended it. */
+    fun epochFor(started: Long): Long? = epochs.get().let { now -> now.current.takeIf { started >= now.reset } }
+
     val currentRevision: Long get() = revisionCounter
 
     private val _storeFlow = MutableStateFlow(CommittedStoreSnapshot())
@@ -265,13 +291,22 @@ class AuditRepository(
         if (memoryOnlyMode) {
             return@withLock memoryOverlayStore ?: cachedStore ?: PersistedAuditStore()
         }
-        cachedStore?.let { return@withLock it }
+        if (durableStoreLoaded && !lastLoadFailed) {
+            cachedStore?.let { return@withLock it }
+        }
+        if (lastLoadFailed) {
+            return@withLock PersistedAuditStore()
+        }
         val loaded = loadStoreUnlocked()
         publishSnapshotUnlocked(loaded)
         loaded
     }
 
     fun enableTemporaryMemoryOnlyMode() {
+        if (!memoryOnlyMode) {
+            memoryOverlayBasedOnDurableStore = durableStoreLoaded && !lastLoadFailed
+            memoryOverlayDirty = false
+        }
         memoryOnlyMode = true
         memoryOverlayStore = memoryOverlayStore ?: cachedStore ?: PersistedAuditStore()
         storageHealth = StorageHealthState.MEMORY_ONLY_MODE
@@ -279,12 +314,174 @@ class AuditRepository(
         publishSnapshotUnlocked(memoryOverlayStore!!)
     }
 
+    private fun restoreMemoryOnlySessionUnlocked(
+        overlay: PersistedAuditStore,
+        dirty: Boolean,
+        basedOnDurable: Boolean,
+        warningOverride: String? = null
+    ) {
+        memoryOnlyMode = true
+        memoryOverlayStore = overlay
+        memoryOverlayDirty = dirty
+        memoryOverlayBasedOnDurableStore = basedOnDurable
+        storageHealth = StorageHealthState.MEMORY_ONLY_MODE
+        storageWarning = warningOverride
+            ?: "Temporary memory-only mode enabled. Durable records and attachments on disk will NOT be modified or written unencrypted."
+        publishSnapshotUnlocked(overlay)
+    }
+
+    private fun isBlankDefaultStore(store: PersistedAuditStore): Boolean =
+        store.copy(lastSuccessfulSaveEpochMs = 0L, schemaVersion = BackupRestoreEngine.MAX_SUPPORTED_SCHEMA_VERSION) ==
+            PersistedAuditStore(lastSuccessfulSaveEpochMs = 0L, schemaVersion = BackupRestoreEngine.MAX_SUPPORTED_SCHEMA_VERSION)
+
     suspend fun retryEncryptionAndPersistCurrent(): PersistenceResult<PersistedAuditStore> = mutex.withLock {
-        val current = if (memoryOnlyMode) (memoryOverlayStore ?: cachedStore ?: PersistedAuditStore()) else (cachedStore ?: PersistedAuditStore())
+        val wasMemoryOnly = memoryOnlyMode
+        val savedOverlay = memoryOverlayStore
+        val wasMemoryDirty = memoryOverlayDirty
+        val wasOverlayBasedOnDurable = memoryOverlayBasedOnDurableStore
+        val current = if (wasMemoryOnly) (savedOverlay ?: cachedStore ?: PersistedAuditStore()) else (cachedStore ?: PersistedAuditStore())
+
+        // 1. Finish any pending wipe first so intentionally wiped data is never resurrected.
+        val hasPendingWipe = wipePending || withContext(Dispatchers.IO) { files.exists(wipeMarkerFile) }
+        if (hasPendingWipe) {
+            val outcome = wipeUnlocked()
+            if (outcome.leftovers.isNotEmpty() || outcome.markerCreationError != null) {
+                val failure = unfinishedWipe()
+                if (wasMemoryOnly) {
+                    restoreMemoryOnlySessionUnlocked(current, wasMemoryDirty, wasOverlayBasedOnDurable)
+                }
+                return@withLock failure
+            }
+            memoryOnlyMode = false
+            memoryOverlayStore = null
+            memoryOverlayDirty = false
+            memoryOverlayBasedOnDurableStore = false
+            persistenceBlockedByCorruption = false
+            return@withLock persistUnlocked(current)
+        }
+
+        // 2. Without a pending wipe, safely reload & validate existing durable data whenever the
+        //    store has never been loaded, the prior load failed, or a memory-only overlay was started
+        //    without a verified durable baseline. Never let an empty fallback overwrite durable files.
+        val needsSafeReload = !durableStoreLoaded || lastLoadFailed || (wasMemoryOnly && !wasOverlayBasedOnDurable)
+        if (needsSafeReload) {
+            val hasDurableFilesOnDisk = withContext(Dispatchers.IO) {
+                files.exists(encryptedStoreFile) || files.exists(previousGoodFile) || files.exists(legacyV1File)
+            }
+            if (hasDurableFilesOnDisk) {
+                memoryOnlyMode = false
+                memoryOverlayStore = null
+                val reloaded = loadStoreUnlocked()
+                if (!durableStoreLoaded || lastLoadFailed || persistenceBlockedByCorruption) {
+                    val failKind = lastErrorKind ?: StorageErrorKind.FILESYSTEM_WRITE_FAILURE
+                    val failMsg = storageWarning
+                        ?: "Unable to read and validate existing encrypted data. Writes remain paused and existing files were preserved."
+                    if (wasMemoryOnly) {
+                        restoreMemoryOnlySessionUnlocked(
+                            overlay = savedOverlay ?: PersistedAuditStore(),
+                            dirty = wasMemoryDirty,
+                            basedOnDurable = wasOverlayBasedOnDurable
+                        )
+                    } else {
+                        publishSnapshotUnlocked(PersistedAuditStore())
+                    }
+                    return@withLock PersistenceResult.Failure(
+                        kind = failKind,
+                        message = failMsg,
+                        previousDataPreserved = true
+                    )
+                }
+
+                if (!withContext(Dispatchers.IO) { crypto.isKeystoreAvailable() }) {
+                    val failMsg = "Android Keystore is unavailable. Existing encrypted data was loaded, but writes remain paused."
+                    storageHealth = StorageHealthState.TEMPORARY_KEYSTORE_ERROR
+                    lastErrorKind = StorageErrorKind.KEYSTORE_UNAVAILABLE
+                    storageWarning = failMsg
+                    persistenceBlockedByCorruption = true
+                    if (wasMemoryOnly) {
+                        restoreMemoryOnlySessionUnlocked(
+                            overlay = savedOverlay ?: PersistedAuditStore(),
+                            dirty = wasMemoryDirty,
+                            basedOnDurable = wasOverlayBasedOnDurable
+                        )
+                    } else {
+                        publishSnapshotUnlocked(reloaded)
+                    }
+                    return@withLock PersistenceResult.Failure(
+                        kind = StorageErrorKind.KEYSTORE_UNAVAILABLE,
+                        message = failMsg,
+                        previousDataPreserved = true
+                    )
+                }
+
+                val hasUnsavedTempEdits = wasMemoryOnly && wasMemoryDirty && savedOverlay != null
+                val durableHasData = !isBlankDefaultStore(reloaded)
+                if (hasUnsavedTempEdits && durableHasData) {
+                    val conflictMsg = "Existing encrypted data was recovered on disk, but temporary memory-only edits cannot be merged automatically. " +
+                        "Durable records on disk and temporary in-memory edits were both kept separate."
+                    restoreMemoryOnlySessionUnlocked(
+                        overlay = savedOverlay!!,
+                        dirty = true,
+                        basedOnDurable = false,
+                        warningOverride = conflictMsg
+                    )
+                    return@withLock PersistenceResult.Failure(
+                        kind = StorageErrorKind.STALE_TRANSACTION_REJECTED,
+                        message = conflictMsg,
+                        previousDataPreserved = true
+                    )
+                }
+
+                if (hasUnsavedTempEdits && !durableHasData) {
+                    memoryOnlyMode = false
+                    memoryOverlayStore = null
+                    memoryOverlayDirty = false
+                    memoryOverlayBasedOnDurableStore = false
+                    persistenceBlockedByCorruption = false
+                    val saveRes = persistUnlocked(savedOverlay!!)
+                    if (saveRes is PersistenceResult.Failure) {
+                        restoreMemoryOnlySessionUnlocked(savedOverlay, dirty = true, basedOnDurable = false)
+                    }
+                    return@withLock saveRes
+                }
+
+                memoryOnlyMode = false
+                memoryOverlayStore = null
+                memoryOverlayDirty = false
+                memoryOverlayBasedOnDurableStore = false
+                persistenceBlockedByCorruption = false
+                revisionCounter++
+                publishSnapshotUnlocked(reloaded)
+                return@withLock PersistenceResult.Success(
+                    data = reloaded,
+                    note = storageWarning ?: "Existing encrypted data reloaded and persistence restored."
+                )
+            }
+        }
+
+        // 3. Legitimate first-run (no durable files on disk) or recovery after a failed save of a
+        //    valid already-loaded in-memory snapshot.
+        val prevBlocked = persistenceBlockedByCorruption
         memoryOnlyMode = false
         memoryOverlayStore = null
         persistenceBlockedByCorruption = false
-        persistUnlocked(current)
+        val res = persistUnlocked(current)
+        if (res is PersistenceResult.Success) {
+            durableStoreLoaded = true
+            lastLoadFailed = false
+            memoryOverlayDirty = false
+            memoryOverlayBasedOnDurableStore = false
+        } else {
+            if (prevBlocked) persistenceBlockedByCorruption = true
+            if (wasMemoryOnly) {
+                restoreMemoryOnlySessionUnlocked(
+                    overlay = current,
+                    dirty = wasMemoryDirty,
+                    basedOnDurable = wasOverlayBasedOnDurable
+                )
+            }
+        }
+        res
     }
 
     suspend fun cleanupAbandonedStagedAttachments(): Int = withContext(Dispatchers.IO) {
@@ -300,7 +497,7 @@ class AuditRepository(
         expectedRevision: Long? = null,
         transform: (PersistedAuditStore) -> PersistedAuditStore
     ): PersistenceResult<PersistedAuditStore> = mutex.withLock {
-        if (expectedEpoch != null && expectedEpoch != destructiveEpochCounter.get()) {
+        if (expectedEpoch != null && expectedEpoch != currentEpoch) {
             return@withLock PersistenceResult.Failure(
                 kind = StorageErrorKind.STALE_TRANSACTION_REJECTED,
                 message = "Queued write rejected because a destructive reset, restore, or profile change occurred.",
@@ -324,25 +521,40 @@ class AuditRepository(
     suspend fun updateDevicePrefs(
         deviceKey: String,
         expectedEpoch: Long? = null,
+        device: DeviceInfo? = null,
         transform: (DeviceUserPrefs) -> DeviceUserPrefs
     ): PersistenceResult<PersistedAuditStore> = updateStoreResult(expectedEpoch = expectedEpoch) { current ->
-        val existing = current.devicePrefs[deviceKey] ?: DeviceUserPrefs()
-        val updatedMap = current.devicePrefs.toMutableMap().apply { put(deviceKey, transform(existing)) }
-        current.copy(devicePrefs = updatedMap)
+        val (shared, prefs) = splitIfShared(deviceKey, current)
+        // Details saved by an older version are under another key. An edit must add to them, not replace them.
+        val existing = prefs[deviceKey]
+            ?: device?.let { IdentityMemory.lookupPrefs(it, prefs, shared) }
+            ?: IdentityMemory.lookupLegacyByKey(deviceKey, prefs, shared)
+            ?: DeviceUserPrefs()
+        current.copy(devicePrefs = prefs + (deviceKey to transform(existing)), sharedMacs = shared)
+    }
+
+    /** A key with an address in it means the MAC is shared, so any record from before that was known is split first. */
+    private fun splitIfShared(deviceKey: String, store: PersistedAuditStore): Pair<Set<String>, Map<String, DeviceUserPrefs>> {
+        if (!deviceKey.startsWith("mac:") || '@' !in deviceKey) return store.sharedMacs to store.devicePrefs
+        val norm = IdentityMemory.mac(deviceKey.removePrefix("mac:").substringBefore('@')) ?: return store.sharedMacs to store.devicePrefs
+        val shared = store.sharedMacs + norm
+        return shared to IdentityMemory.migrateSharedMacPrefs(store.devicePrefs, shared)
     }
 
     suspend fun deleteDeviceHistory(
         deviceKey: String,
         ipFallback: String? = null
     ): PersistenceResult<PersistedAuditStore> = updateStoreResult { current ->
-        val updatedPrefs = current.devicePrefs.toMutableMap().apply {
-            remove(deviceKey)
-            if (ipFallback != null) remove(ipFallback)
-        }
-        val updatedEvents = current.timelineEvents.filterNot {
-            it.deviceKey == deviceKey || (ipFallback != null && it.deviceKey == ipFallback)
-        }
-        current.copy(devicePrefs = updatedPrefs, timelineEvents = updatedEvents)
+        val (shared, prefs) = splitIfShared(deviceKey, current)
+        val forgotten = IdentityMemory.keysToForget(deviceKey, prefs) + listOfNotNull(ipFallback)
+        current.copy(
+            devicePrefs = prefs - forgotten,
+            timelineEvents = current.timelineEvents.filterNot { ev ->
+                val ek = ev.deviceKey
+                ek != null && (ek in forgotten || IdentityMemory.shouldForgetTimelineKey(deviceKey, ek))
+            },
+            sharedMacs = shared
+        )
     }
 
     suspend fun addScanHistory(
@@ -376,7 +588,7 @@ class AuditRepository(
         val res = persistUnlocked(current.copy(activeProfileId = profileId, lastSuccessfulSaveEpochMs = System.currentTimeMillis()))
         if (res is PersistenceResult.Success) {
             // Bump epoch on active profile switch so stale profile-bound jobs do not bleed across profiles (F1)
-            destructiveEpochCounter.incrementAndGet()
+            epochs.updateAndGet { it.copy(current = it.current + 1) }
             publishSnapshotUnlocked(res.data)
         }
         res
@@ -394,7 +606,7 @@ class AuditRepository(
         )
         val res = persistUnlocked(candidate)
         if (res is PersistenceResult.Success) {
-            destructiveEpochCounter.incrementAndGet()
+            epochs.updateAndGet { it.copy(current = it.current + 1) }
             publishSnapshotUnlocked(res.data)
         }
         res
@@ -513,8 +725,11 @@ class AuditRepository(
         current.copy(timelineEvents = (listOf(event) + current.timelineEvents).take(500))
     }
 
-    suspend fun addSignalSurvey(entry: SignalSurveyEntry): PersistenceResult<PersistedAuditStore> =
-        updateStoreResult { current ->
+    suspend fun addSignalSurvey(
+        entry: SignalSurveyEntry,
+        expectedEpoch: Long? = null
+    ): PersistenceResult<PersistedAuditStore> =
+        updateStoreResult(expectedEpoch = expectedEpoch) { current ->
             current.copy(signalSurveys = (listOf(entry) + current.signalSurveys).take(200))
         }
 
@@ -523,8 +738,11 @@ class AuditRepository(
             current.copy(signalSurveys = current.signalSurveys.filterNot { it.id == id })
         }
 
-    suspend fun addLatencyResult(result: GatewayLatencyResult): PersistenceResult<PersistedAuditStore> =
-        updateStoreResult { current ->
+    suspend fun addLatencyResult(
+        result: GatewayLatencyResult,
+        expectedEpoch: Long? = null
+    ): PersistenceResult<PersistedAuditStore> =
+        updateStoreResult(expectedEpoch = expectedEpoch) { current ->
             current.copy(latencyHistory = (listOf(result) + current.latencyHistory).take(100))
         }
 
@@ -550,8 +768,11 @@ class AuditRepository(
         current.copy(dashboardPrefs = transform(current.dashboardPrefs))
     }
 
-    suspend fun addFaultFinderReport(report: FaultFinderReport): PersistenceResult<PersistedAuditStore> =
-        updateStoreResult { current ->
+    suspend fun addFaultFinderReport(
+        report: FaultFinderReport,
+        expectedEpoch: Long? = null
+    ): PersistenceResult<PersistedAuditStore> =
+        updateStoreResult(expectedEpoch = expectedEpoch) { current ->
             current.copy(faultHistory = (listOf(report) + current.faultHistory).take(50))
         }
 
@@ -571,8 +792,11 @@ class AuditRepository(
         current.copy(monitoringSpans = (listOf(span) + filtered).take(500))
     }
 
-    suspend fun appendWifiSample(sample: WifiSamplePoint): PersistenceResult<PersistedAuditStore> =
-        updateStoreResult { current ->
+    suspend fun appendWifiSample(
+        sample: WifiSamplePoint,
+        expectedEpoch: Long? = null
+    ): PersistenceResult<PersistedAuditStore> =
+        updateStoreResult(expectedEpoch = expectedEpoch) { current ->
             val combined = current.wifiSamples + sample
             val bounded = if (combined.size > 5000) combined.takeLast(5000) else combined
             current.copy(wifiSamples = bounded)
@@ -785,8 +1009,9 @@ class AuditRepository(
         }
 
     suspend fun updateBroadbandAccount(
+        expectedEpoch: Long? = null,
         transform: (BroadbandAccount) -> BroadbandAccount
-    ): PersistenceResult<PersistedAuditStore> = updateStoreResult { current ->
+    ): PersistenceResult<PersistedAuditStore> = updateStoreResult(expectedEpoch = expectedEpoch) { current ->
         current.copy(broadbandAccount = transform(current.broadbandAccount))
     }
 
@@ -874,38 +1099,104 @@ class AuditRepository(
             if (memoryOnlyMode) {
                 val empty = PersistedAuditStore()
                 memoryOverlayStore = empty
+                memoryOverlayDirty = false
+                memoryOverlayBasedOnDurableStore = false
                 publishSnapshotUnlocked(empty)
                 return@withLock PersistenceResult.Success(empty, note = "Cleared temporary memory-only session; durable storage untouched.")
             }
-            val deleteErrors = mutableListOf<String>()
-            withContext(Dispatchers.IO) {
-                listOf(encryptedStoreFile, previousGoodFile, preRestoreRollbackFile, restoreJournalFile, legacyV1File, quarantinedFile).forEach { file ->
-                    val res = files.deleteFile(file)
-                    if (res.isFailure || res.getOrDefault(false) == false) {
-                        deleteErrors.add(file.name)
-                    }
-                }
-                if (!attachmentStore.deleteAllAttachments()) {
-                    deleteErrors.add("attachments")
-                }
-                crypto.resetKey()
-            }
-            if (deleteErrors.isNotEmpty()) {
+            val outcome = wipeUnlocked()
+            if (outcome.markerCreationError != null) {
                 return@withLock PersistenceResult.Failure(
                     kind = StorageErrorKind.FILESYSTEM_WRITE_FAILURE,
-                    message = "Could not delete local files: ${deleteErrors.joinToString(", ")}.",
-                    previousDataPreserved = false
+                    message = storageWarning ?: "Could not start full delete: unable to create wipe marker. Existing data was not altered.",
+                    previousDataPreserved = true
                 )
             }
-            val empty = PersistedAuditStore()
-            memoryOnlyMode = false
-            memoryOverlayStore = null
-            persistenceBlockedByCorruption = false
-            storageWarning = null
-            lastErrorKind = null
-            persistUnlocked(empty)
+            if (outcome.leftovers.isNotEmpty()) return@withLock unfinishedWipe()
+            when (val res = persistUnlocked(PersistedAuditStore())) {
+                is PersistenceResult.Success -> if (outcome.keyReplaced) res else res.copy(
+                    note = "All local LAN Audit data & attachments deleted. Android couldn't replace the old encryption key, but nothing it protected is left."
+                )
+                is PersistenceResult.Failure -> res.copy(
+                    message = "Everything was deleted, but new data can't be saved yet. $storageWarning", previousDataPreserved = false
+                )
+            }
         }
     }
+
+    private data class WipeOutcome(
+        val leftovers: List<String> = emptyList(),
+        val keyReplaced: Boolean = false,
+        val markerCreationError: String? = null
+    )
+
+    /**
+     * Deletes every local file and replaces the key. Returns any remaining files, whether the key was replaced,
+     * or a marker-creation error if the wipe had to abort before any destructive work.
+     *
+     * [wipeMarkerFile] is written and verified BEFORE touching memory or deleting files so a failed marker write
+     * cannot leave a markerless partial delete whose previous-good backup would be resurrected on restart.
+     */
+    private suspend fun wipeUnlocked(): WipeOutcome {
+        val markerError = withContext(Dispatchers.IO) {
+            if (files.exists(wipeMarkerFile)) {
+                null
+            } else {
+                val res = files.writeAtomically(wipeMarkerFile, "WIPE_IN_PROGRESS".toByteArray(Charsets.UTF_8), null)
+                when {
+                    res.isFailure -> res.exceptionOrNull()?.message ?: "unable to write ${wipeMarkerFile.name}"
+                    !files.exists(wipeMarkerFile) -> "unable to verify ${wipeMarkerFile.name}"
+                    else -> null
+                }
+            }
+        }
+        if (markerError != null) {
+            storageHealth = StorageHealthState.FILESYSTEM_WRITE_ERROR
+            lastErrorKind = StorageErrorKind.FILESYSTEM_WRITE_FAILURE
+            storageWarning = "Could not start full delete: unable to create wipe marker ($markerError). Existing data was not altered."
+            publishSnapshotUnlocked(cachedStore ?: PersistedAuditStore())
+            return WipeOutcome(markerCreationError = markerError)
+        }
+        wipePending = true
+        cachedStore = PersistedAuditStore()
+        durableStoreLoaded = false
+        lastLoadFailed = false
+        memoryOnlyMode = false
+        memoryOverlayStore = null
+        memoryOverlayDirty = false
+        memoryOverlayBasedOnDurableStore = false
+        val leftovers = mutableListOf<String>()
+        val keyReplaced = withContext(Dispatchers.IO) {
+            fun delete(file: File) {
+                if (files.deleteFile(file).getOrDefault(false) == false) leftovers.add(file.name)
+            }
+            listOf(encryptedStoreFile, previousGoodFile, preRestoreRollbackFile, restoreJournalFile, legacyV1File, quarantinedFile).forEach(::delete)
+            // A save that was cut off can leave a copy under a temporary name.
+            encryptedStoreFile.parentFile?.listFiles { f -> f.isFile && f.name.startsWith("lan_audit_store") && f.name.endsWith(".tmp") }
+                .orEmpty().forEach(::delete)
+            if (!attachmentStore.deleteAllAttachments()) leftovers.add("attachments")
+            val replaced = crypto.resetKey()
+            if (leftovers.isEmpty()) delete(wipeMarkerFile)
+            replaced
+        }
+        wipePending = leftovers.isNotEmpty()
+        durableStoreLoaded = !wipePending
+        persistenceBlockedByCorruption = wipePending
+        storageHealth = if (wipePending) StorageHealthState.FILESYSTEM_WRITE_ERROR else StorageHealthState.ENCRYPTED_KEYSTORE
+        lastErrorKind = if (wipePending) StorageErrorKind.FILESYSTEM_WRITE_FAILURE else null
+        storageWarning = if (!wipePending) null else
+            "Not everything could be deleted (${leftovers.joinToString()}). Nothing left behind is shown or used, and saving is paused. " +
+                "Choose delete all data again. LAN Audit also tries again each time it starts."
+        revisionCounter++
+        publishSnapshotUnlocked(PersistedAuditStore())
+        return WipeOutcome(leftovers = leftovers, keyReplaced = keyReplaced)
+    }
+
+    private fun unfinishedWipe() = PersistenceResult.Failure(
+        kind = StorageErrorKind.FILESYSTEM_WRITE_FAILURE,
+        message = storageWarning ?: "Not everything could be deleted yet. Choose delete all data again.",
+        previousDataPreserved = false
+    )
 
     // ============================================================
     // PORTABLE BACKUP STREAMING (F4 / C1 / C3), SAFE SELECTIVE RESTORE (F3 / C2), DELIVERY TRACKING (F5)
@@ -1111,7 +1402,7 @@ class AuditRepository(
             val migrated = migrateStoreSchemaIfNeeded(rawStore)
             val (curStore, curRev, curEpoch) = mutex.withLock {
                 val s = activeStoreUnlocked()
-                Triple(s, revisionCounter, destructiveEpochCounter.get())
+                Triple(s, revisionCounter, currentEpoch)
             }
             BackupRestoreEngine.buildBoundPreview(
                 currentStore = curStore,
@@ -1185,7 +1476,7 @@ class AuditRepository(
         preview: BoundBackupPreview,
         mode: RestoreMode = RestoreMode.MERGE_KEEP_LOCAL
     ): PersistenceResult<PersistedAuditStore> = mutex.withLock {
-        if (preview.boundStoreRevision != revisionCounter || preview.boundStoreEpoch != destructiveEpochCounter.get()) {
+        if (preview.boundStoreRevision != revisionCounter || preview.boundStoreEpoch != currentEpoch) {
             discardPendingBackupPreview(preview)
             return@withLock PersistenceResult.Failure(
                 kind = StorageErrorKind.STALE_TRANSACTION_REJECTED,
@@ -1223,6 +1514,10 @@ class AuditRepository(
         }
 
         val current = activeStoreUnlocked()
+        if (wipePending) {
+            discardPendingBackupPreview(preview)
+            return@withLock unfinishedWipe()
+        }
         val existingLocalIds = withContext(Dispatchers.IO) {
             EncryptedAttachmentStore.collectReferencedIds(current)
                 .filter { attachmentStore.existsAttachment(it) }
@@ -1358,7 +1653,7 @@ class AuditRepository(
 
         // Commit succeeded cleanly -> drain monitoring & advance epoch (C4), remove journal & preview stage, retire orphans
         persistenceBlockedByCorruption = false
-        invalidateAndDrainMonitoring()
+        endSessions()
         withContext(Dispatchers.IO) {
             files.deleteFile(restoreJournalFile)
             if (!preview.stagedPreviewToken.isNullOrBlank()) {
@@ -1368,7 +1663,7 @@ class AuditRepository(
         }
         publishSnapshotUnlocked((commitRes as PersistenceResult.Success).data)
         commitRes
-    }
+    }.also { if (it is PersistenceResult.Success) drainMonitoring() }
 
     /**
      * C2: Recovers the database from the verified encrypted `.pre_restore.bak` rollback copy.
@@ -1383,6 +1678,8 @@ class AuditRepository(
                 previousDataPreserved = true
             )
         }
+        activeStoreUnlocked()
+        if (wipePending) return@withLock unfinishedWipe()
         val decoded = withContext(Dispatchers.IO) {
             if (!files.exists(preRestoreRollbackFile)) return@withContext null
             val bytes = files.readBytes(preRestoreRollbackFile).getOrNull() ?: return@withContext null
@@ -1398,11 +1695,11 @@ class AuditRepository(
         val migrated = migrateStoreSchemaIfNeeded(decoded)
         val res = persistUnlocked(migrated.copy(lastSuccessfulSaveEpochMs = System.currentTimeMillis()), allowRecoveryFromCorruption = true)
         if (res is PersistenceResult.Success) {
-            invalidateAndDrainMonitoring()
+            endSessions()
             publishSnapshotUnlocked(res.data)
         }
         res
-    }
+    }.also { if (it is PersistenceResult.Success) drainMonitoring() }
 
     /**
      * Convenience wrapper for single-step byte restore (used by v2.0.1 regression tests).
@@ -1446,14 +1743,17 @@ class AuditRepository(
         if (memoryOnlyMode) {
             return memoryOverlayStore ?: cachedStore ?: PersistedAuditStore()
         }
-        return cachedStore ?: loadStoreUnlocked()
+        if (lastLoadFailed) {
+            return PersistedAuditStore()
+        }
+        return if (durableStoreLoaded) (cachedStore ?: loadStoreUnlocked()) else loadStoreUnlocked()
     }
 
     private fun publishSnapshotUnlocked(store: PersistedAuditStore) {
         _storeFlow.value = CommittedStoreSnapshot(
             store = store,
             revision = revisionCounter,
-            epoch = destructiveEpochCounter.get(),
+            epoch = currentEpoch,
             storageHealth = storageHealth,
             storageWarning = storageWarning,
             memoryOnlyMode = memoryOnlyMode,
@@ -1495,8 +1795,20 @@ class AuditRepository(
         attachmentStore.retireUnreferencedAttachments(protectedIds = protected, deleteAbandonedStageFiles = true)
     }
 
+    private data class LoadOutcome(
+        val store: PersistedAuditStore,
+        val loadedAuthoritatively: Boolean
+    )
+
     private suspend fun loadStoreUnlocked(): PersistedAuditStore {
-        val loaded = withContext(Dispatchers.IO) {
+        // A full delete was cut off. Finish it before anything left behind can be loaded or recovered.
+        if (withContext(Dispatchers.IO) { files.exists(wipeMarkerFile) }) {
+            val outcome = wipeUnlocked()
+            if (outcome.leftovers.isNotEmpty() || outcome.markerCreationError != null) {
+                return PersistedAuditStore()
+            }
+        }
+        val outcome = withContext(Dispatchers.IO) {
             when {
                 files.exists(encryptedStoreFile) -> loadEncryptedStoreWithRecovery()
                 files.exists(previousGoodFile) -> recoverFromPreviousGoodBackup("Primary encrypted store missing; recovered from last known good encrypted backup.")
@@ -1505,28 +1817,38 @@ class AuditRepository(
                     if (crypto.isKeystoreAvailable()) {
                         storageHealth = StorageHealthState.ENCRYPTED_KEYSTORE
                         storageWarning = null
+                        lastErrorKind = null
+                        persistenceBlockedByCorruption = false
                     } else {
                         storageHealth = StorageHealthState.TEMPORARY_KEYSTORE_ERROR
                         lastErrorKind = StorageErrorKind.KEYSTORE_UNAVAILABLE
                         storageWarning = "Android Keystore is unavailable. Plaintext storage is disabled; enable temporary memory-only mode or restart the device."
                     }
-                    PersistedAuditStore()
+                    LoadOutcome(PersistedAuditStore(), loadedAuthoritatively = true)
                 }
             }
         }
-        val migrated = migrateStoreSchemaIfNeeded(applyRetentionPolicy(loaded))
-        cachedStore = migrated
+        val migrated = migrateStoreSchemaIfNeeded(applyRetentionPolicy(outcome.store))
+        if (outcome.loadedAuthoritatively) {
+            cachedStore = migrated
+            durableStoreLoaded = true
+            lastLoadFailed = false
+        } else {
+            cachedStore = null
+            durableStoreLoaded = false
+            lastLoadFailed = true
+        }
         return migrated
     }
 
-    private fun loadEncryptedStoreWithRecovery(): PersistedAuditStore {
+    private fun loadEncryptedStoreWithRecovery(): LoadOutcome {
         val rawResult = files.readBytes(encryptedStoreFile)
         if (rawResult.isFailure) {
             storageHealth = StorageHealthState.FILESYSTEM_WRITE_ERROR
             lastErrorKind = StorageErrorKind.FILESYSTEM_WRITE_FAILURE
             persistenceBlockedByCorruption = true
             storageWarning = "Unable to read encrypted local store (${rawResult.exceptionOrNull()?.message}). Writes are paused to protect existing data."
-            return PersistedAuditStore()
+            return LoadOutcome(PersistedAuditStore(), loadedAuthoritatively = false)
         }
         val rawBytes = rawResult.getOrThrow()
 
@@ -1545,7 +1867,7 @@ class AuditRepository(
             lastErrorKind = StorageErrorKind.CORRUPTED_ENCRYPTED_STORE
             persistenceBlockedByCorruption = true
             storageWarning = "Encrypted store header is corrupted. Original file was quarantined and writes are paused so valid data is never overwritten."
-            return PersistedAuditStore()
+            return LoadOutcome(PersistedAuditStore(), loadedAuthoritatively = false)
         }
 
         return when (val outcome = crypto.decrypt(rawBytes)) {
@@ -1560,13 +1882,13 @@ class AuditRepository(
                         lastErrorKind = StorageErrorKind.FUTURE_SCHEMA_UNSUPPORTED
                         persistenceBlockedByCorruption = true
                         storageWarning = "Local database schema v${decoded.schemaVersion} is newer than this app version supports. Writes paused to prevent downgrade corruption."
-                        PersistedAuditStore()
+                        LoadOutcome(PersistedAuditStore(), loadedAuthoritatively = false)
                     } else {
                         storageHealth = StorageHealthState.ENCRYPTED_KEYSTORE
                         storageWarning = null
                         lastErrorKind = null
                         persistenceBlockedByCorruption = false
-                        decoded
+                        LoadOutcome(decoded, loadedAuthoritatively = true)
                     }
                 } else {
                     files.copyFile(encryptedStoreFile, quarantinedFile)
@@ -1577,7 +1899,7 @@ class AuditRepository(
                         lastErrorKind = StorageErrorKind.CORRUPTED_ENCRYPTED_STORE
                         persistenceBlockedByCorruption = true
                         storageWarning = "Decrypted store JSON was corrupted; original file quarantined and writes paused."
-                        PersistedAuditStore()
+                        LoadOutcome(PersistedAuditStore(), loadedAuthoritatively = false)
                     }
                 }
             }
@@ -1587,14 +1909,14 @@ class AuditRepository(
                 lastErrorKind = StorageErrorKind.KEY_PERMANENTLY_INVALIDATED
                 persistenceBlockedByCorruption = true
                 storageWarning = "Android Keystore key permanently invalidated (${outcome.reason}). Existing encrypted file is preserved; restore an encrypted backup or reset data explicitly."
-                PersistedAuditStore()
+                LoadOutcome(PersistedAuditStore(), loadedAuthoritatively = false)
             }
             is EncryptedStoreCipher.DecryptionOutcome.TemporaryFailure -> {
                 storageHealth = StorageHealthState.TEMPORARY_KEYSTORE_ERROR
                 lastErrorKind = StorageErrorKind.TEMPORARY_ENCRYPTION_FAILURE
                 persistenceBlockedByCorruption = true
                 storageWarning = "Android Keystore is temporarily unavailable (${outcome.reason}). Writes are paused so existing encrypted data is not overwritten."
-                PersistedAuditStore()
+                LoadOutcome(PersistedAuditStore(), loadedAuthoritatively = false)
             }
             is EncryptedStoreCipher.DecryptionOutcome.FormatError -> {
                 files.copyFile(encryptedStoreFile, quarantinedFile)
@@ -1605,13 +1927,13 @@ class AuditRepository(
                     lastErrorKind = StorageErrorKind.CORRUPTED_ENCRYPTED_STORE
                     persistenceBlockedByCorruption = true
                     storageWarning = "Encrypted store integrity check failed (${outcome.reason}). Original file was quarantined and writes are paused."
-                    PersistedAuditStore()
+                    LoadOutcome(PersistedAuditStore(), loadedAuthoritatively = false)
                 }
             }
         }
     }
 
-    private fun recoverFromPreviousGoodBackup(notice: String): PersistedAuditStore {
+    private fun recoverFromPreviousGoodBackup(notice: String): LoadOutcome {
         val raw = files.readBytes(previousGoodFile).getOrNull()
         if (raw != null && EncryptedStoreCipher.isEncryptedEnvelope(raw)) {
             val dec = crypto.decrypt(raw)
@@ -1619,13 +1941,13 @@ class AuditRepository(
                 val parsed = runCatching {
                     json.decodeFromString<PersistedAuditStore>(String(dec.plaintext, Charsets.UTF_8))
                 }.getOrNull()
-                if (parsed != null) {
+                if (parsed != null && parsed.schemaVersion <= BackupRestoreEngine.MAX_SUPPORTED_SCHEMA_VERSION) {
                     files.writeAtomically(encryptedStoreFile, raw, previousBackup = null)
                     storageHealth = StorageHealthState.RECOVERED_FROM_BACKUP_COPY
                     storageWarning = notice
                     lastErrorKind = null
                     persistenceBlockedByCorruption = false
-                    return parsed
+                    return LoadOutcome(parsed, loadedAuthoritatively = true)
                 }
             }
         }
@@ -1633,10 +1955,10 @@ class AuditRepository(
         lastErrorKind = StorageErrorKind.CORRUPTED_ENCRYPTED_STORE
         persistenceBlockedByCorruption = true
         storageWarning = "Primary and recovery encrypted copies could not be decrypted. Writes are paused to prevent data loss."
-        return PersistedAuditStore()
+        return LoadOutcome(PersistedAuditStore(), loadedAuthoritatively = false)
     }
 
-    private fun upgradeUnencryptedStoreInPlace(legacyStore: PersistedAuditStore): PersistedAuditStore {
+    private fun upgradeUnencryptedStoreInPlace(legacyStore: PersistedAuditStore): LoadOutcome {
         val migrated = migrateStoreSchemaIfNeeded(legacyStore)
         val payload = json.encodeToString(migrated).toByteArray(Charsets.UTF_8)
         return when (val enc = crypto.encrypt(payload)) {
@@ -1645,28 +1967,37 @@ class AuditRepository(
                 if (writeRes.isSuccess && verifyEncryptedFileReadable(encryptedStoreFile)) {
                     storageHealth = StorageHealthState.MIGRATED_FROM_V1
                     storageWarning = null
+                    lastErrorKind = null
                     persistenceBlockedByCorruption = false
+                    LoadOutcome(migrated, loadedAuthoritatively = true)
                 } else {
                     storageHealth = StorageHealthState.FILESYSTEM_WRITE_ERROR
                     lastErrorKind = StorageErrorKind.LEGACY_MIGRATION_FAILED
                     persistenceBlockedByCorruption = true
                     storageWarning = "Could not complete encrypted upgrade of legacy file; existing data loaded read-only."
+                    LoadOutcome(migrated, loadedAuthoritatively = false)
                 }
-                migrated
             }
             else -> {
                 storageHealth = StorageHealthState.TEMPORARY_KEYSTORE_ERROR
                 lastErrorKind = StorageErrorKind.LEGACY_MIGRATION_FAILED
                 persistenceBlockedByCorruption = true
                 storageWarning = "Keystore unavailable during legacy encryption upgrade; loaded read-only without overwriting file."
-                migrated
+                LoadOutcome(migrated, loadedAuthoritatively = false)
             }
         }
     }
 
-    private fun migrateLegacyV1FileSafely(): PersistedAuditStore {
-        val rawText = files.readBytes(legacyV1File).mapCatching { String(it, Charsets.UTF_8) }.getOrNull()
-            ?: return PersistedAuditStore()
+    private fun migrateLegacyV1FileSafely(): LoadOutcome {
+        val rawResult = files.readBytes(legacyV1File)
+        val rawText = rawResult.mapCatching { String(it, Charsets.UTF_8) }.getOrNull()
+        if (rawText == null) {
+            storageHealth = StorageHealthState.FILESYSTEM_WRITE_ERROR
+            lastErrorKind = StorageErrorKind.FILESYSTEM_WRITE_FAILURE
+            persistenceBlockedByCorruption = true
+            storageWarning = "Unable to read legacy v1.0.0 audit file (${rawResult.exceptionOrNull()?.message}); writes paused to preserve existing data."
+            return LoadOutcome(PersistedAuditStore(), loadedAuthoritatively = false)
+        }
         val decoded = runCatching {
             migrateStoreSchemaIfNeeded(json.decodeFromString<PersistedAuditStore>(rawText))
         }.getOrNull()
@@ -1675,7 +2006,7 @@ class AuditRepository(
             lastErrorKind = StorageErrorKind.LEGACY_MIGRATION_FAILED
             persistenceBlockedByCorruption = true
             storageWarning = "Legacy v1.0.0 audit file could not be parsed; preserved untouched."
-            return PersistedAuditStore()
+            return LoadOutcome(PersistedAuditStore(), loadedAuthoritatively = false)
         }
 
         val payload = json.encodeToString(decoded).toByteArray(Charsets.UTF_8)
@@ -1688,35 +2019,36 @@ class AuditRepository(
                     storageWarning = null
                     lastErrorKind = null
                     persistenceBlockedByCorruption = false
+                    LoadOutcome(decoded, loadedAuthoritatively = true)
                 } else {
                     files.deleteFile(encryptedStoreFile)
                     storageHealth = StorageHealthState.FILESYSTEM_WRITE_ERROR
                     lastErrorKind = StorageErrorKind.LEGACY_MIGRATION_FAILED
                     persistenceBlockedByCorruption = true
                     storageWarning = "Legacy migration verification failed; original v1.0.0 file was preserved."
+                    LoadOutcome(decoded, loadedAuthoritatively = false)
                 }
-                decoded
             }
             is EncryptedStoreCipher.CryptoWriteResult.KeystoreUnavailable -> {
                 storageHealth = StorageHealthState.TEMPORARY_KEYSTORE_ERROR
                 lastErrorKind = StorageErrorKind.KEYSTORE_UNAVAILABLE
                 persistenceBlockedByCorruption = true
                 storageWarning = "Cannot migrate legacy v1.0.0 store without Keystore encryption (${enc.reason}). Original file preserved."
-                decoded
+                LoadOutcome(decoded, loadedAuthoritatively = false)
             }
             is EncryptedStoreCipher.CryptoWriteResult.KeyInvalidated -> {
                 storageHealth = StorageHealthState.KEY_INVALIDATED_BACKUP_PRESERVED
                 lastErrorKind = StorageErrorKind.KEY_PERMANENTLY_INVALIDATED
                 persistenceBlockedByCorruption = true
                 storageWarning = "Keystore key invalidated during migration (${enc.reason}). Original file preserved."
-                decoded
+                LoadOutcome(decoded, loadedAuthoritatively = false)
             }
             is EncryptedStoreCipher.CryptoWriteResult.TemporaryFailure -> {
                 storageHealth = StorageHealthState.TEMPORARY_KEYSTORE_ERROR
                 lastErrorKind = StorageErrorKind.TEMPORARY_ENCRYPTION_FAILURE
                 persistenceBlockedByCorruption = true
                 storageWarning = "Temporary encryption error during migration (${enc.reason}). Original file preserved."
-                decoded
+                LoadOutcome(decoded, loadedAuthoritatively = false)
             }
         }
     }
@@ -1809,12 +2141,14 @@ class AuditRepository(
     ): PersistenceResult<PersistedAuditStore> {
         if (memoryOnlyMode) {
             memoryOverlayStore = candidate
+            memoryOverlayDirty = true
             revisionCounter++
             storageHealth = StorageHealthState.MEMORY_ONLY_MODE
             publishSnapshotUnlocked(candidate)
             return PersistenceResult.Success(candidate, note = "Saved in temporary memory-only mode (durable files untouched).")
         }
 
+        if (wipePending) return unfinishedWipe()
         if (persistenceBlockedByCorruption && !allowRecoveryFromCorruption) {
             return PersistenceResult.Failure(
                 kind = lastErrorKind ?: StorageErrorKind.CORRUPTED_ENCRYPTED_STORE,
@@ -1834,6 +2168,8 @@ class AuditRepository(
                     )
                     if (writeRes.isSuccess) {
                         cachedStore = candidate
+                        durableStoreLoaded = true
+                        lastLoadFailed = false
                         revisionCounter++
                         storageHealth = StorageHealthState.ENCRYPTED_KEYSTORE
                         storageWarning = null

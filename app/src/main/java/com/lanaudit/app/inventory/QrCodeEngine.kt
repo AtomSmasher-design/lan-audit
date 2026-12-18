@@ -153,7 +153,12 @@ object QrCodeEngine {
                 DecodeHintType.TRY_HARDER to true,
                 DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE)
             )
-            MultiFormatReader().decode(bitmap, hints).text
+            try {
+                MultiFormatReader().decode(bitmap, hints).text
+            } catch (_: com.google.zxing.NotFoundException) {
+                // ZXing misses a few clean, computer-drawn codes. Read those again as a plain barcode image.
+                MultiFormatReader().decode(bitmap, hints + (DecodeHintType.PURE_BARCODE to true)).text
+            }
         }
     }
 

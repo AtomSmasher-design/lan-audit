@@ -179,7 +179,10 @@ data class MonitoringSessionSpan(
     val startedElapsedRealtimeMs: Long? = null,
     val endedElapsedRealtimeMs: Long? = null,
     val bootId: String? = null,
-    val startedOffline: Boolean = false
+    val startedOffline: Boolean = false,
+    // v4.9.18: the last moment monitoring was known to be working, for sessions cut short by a reboot or a closed app
+    val lastObservedAtEpochMs: Long? = null,
+    val lastObservedElapsedRealtimeMs: Long? = null
 )
 
 data class OutageReliabilitySummary(
@@ -211,9 +214,9 @@ enum class GraphPeriod(val displayLabel: String, val windowMs: Long) {
     TWENTY_FOUR_HOURS("24h", 24 * 60 * 60_000L),
     SEVEN_DAYS("7d", 7L * 24 * 60 * 60_000L),
     THIRTY_DAYS("30d", 30L * 24 * 60 * 60_000L),
-    NINETY_DAYS("3m", 90L * 24 * 60 * 60_000L),
-    SIX_MONTHS("6m", 180L * 24 * 60 * 60_000L),
-    TWELVE_MONTHS("12m", 365L * 24 * 60 * 60_000L)
+    NINETY_DAYS("3mo", 90L * 24 * 60 * 60_000L),
+    SIX_MONTHS("6mo", 180L * 24 * 60 * 60_000L),
+    TWELVE_MONTHS("12mo", 365L * 24 * 60 * 60_000L)
 }
 
 @Serializable

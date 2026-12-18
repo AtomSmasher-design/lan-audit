@@ -184,6 +184,9 @@ object BackupRestoreEngine {
             virtualFloorWalls = filteredWalls,
             proposedApNodes = filteredAps,
             playbookCompletedStepIds = filteredPlaybooks,
+            // Rebuilt automatically, so it is not worth exporting
+            manufacturerCache = emptyMap(),
+            sharedMacs = if (options.includeDevicePrefs || options.includeProfilesAndBaselines) store.sharedMacs else emptySet(),
             // Never carry active background monitoring enabled state into an exported backup
             monitoringSettings = store.monitoringSettings.copy(enabled = false)
         )
@@ -328,10 +331,22 @@ object BackupRestoreEngine {
             mergeById(current.ipAllocations, inc.ipAllocations, preferBackup) { it.ipAddress }
         } else current.ipAllocations
 
-        val mergedDevicePrefs = if (isIncluded(BackupCategory.DEVICE_PREFS)) {
+        val rawMergedDevicePrefs = if (isIncluded(BackupCategory.DEVICE_PREFS)) {
             if (preferBackup) current.devicePrefs + inc.devicePrefs
             else inc.devicePrefs + current.devicePrefs
         } else current.devicePrefs
+
+        val incomingSharedMacs = if (isIncluded(BackupCategory.DEVICE_PREFS) || isIncluded(BackupCategory.PROFILES_AND_BASELINES)) {
+            inc.sharedMacs
+        } else emptySet()
+        val mergedSharedMacs = com.lanaudit.app.model.IdentityMemory.allSharedMacs(
+            storedShared = current.sharedMacs,
+            saved = rawMergedDevicePrefs,
+            currentShared = incomingSharedMacs
+        )
+        val mergedDevicePrefs = if (mergedSharedMacs.isNotEmpty()) {
+            com.lanaudit.app.model.IdentityMemory.migrateSharedMacPrefs(rawMergedDevicePrefs, mergedSharedMacs)
+        } else rawMergedDevicePrefs
 
         val mergedHistory = if (isIncluded(BackupCategory.AUDIT_HISTORY_AND_TIMELINE)) {
             mergeById(current.scanHistory, inc.scanHistory, preferBackup) { it.id }
@@ -469,6 +484,7 @@ object BackupRestoreEngine {
         val combined = current.copy(
             schemaVersion = MAX_SUPPORTED_SCHEMA_VERSION,
             devicePrefs = mergedDevicePrefs,
+            sharedMacs = mergedSharedMacs,
             scanHistory = mergedHistory,
             networkProfiles = mergedProfiles,
             activeProfileId = current.activeProfileId ?: inc.activeProfileId ?: mergedProfiles.firstOrNull()?.id,

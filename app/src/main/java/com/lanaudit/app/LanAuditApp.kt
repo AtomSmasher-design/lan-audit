@@ -25,7 +25,8 @@ class LanAuditApp : Application() {
         // Reconcile any abandoned staged attachment files left by an interrupted write/crash (F2 fix)
         applicationScope.launch {
             runCatching {
-                auditRepository.loadStore()
+                com.lanaudit.app.data.OuiDatabase.prewarm()
+                com.lanaudit.app.data.OuiDatabase.online = auditRepository.loadStore().manufacturerCache
                 auditRepository.cleanupAbandonedStagedAttachments()
             }
         }

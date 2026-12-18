@@ -119,15 +119,26 @@ class ShizukuArpBridge(private val context: Context) {
     // Requires the same user-granted Shizuku permission as the regular service.
     private fun compatibilityRead(): String? {
         val server = moe.shizuku.server.IShizukuService.Stub.asInterface(Shizuku.getBinder()) ?: return null
-        val process = server.newProcess(arrayOf("/system/bin/cat", "/proc/net/arp"), null, null)
-            ?: return null
-        return try {
-            val text = android.os.ParcelFileDescriptor.AutoCloseInputStream(process.inputStream)
-                .bufferedReader().use { it.readText() }
-            text.takeIf { process.waitFor() == 0 && it.contains("HW address") }
-        } finally {
-            runCatching { process.destroy() }
+        val combined = StringBuilder()
+        fun runCmd(header: String, vararg cmd: String) {
+            runCatching {
+                val process = server.newProcess(cmd, null, null) ?: return
+                try {
+                    val text = android.os.ParcelFileDescriptor.AutoCloseInputStream(process.inputStream)
+                        .bufferedReader().use { it.readText() }
+                    if (process.waitFor() == 0 && text.isNotBlank()) {
+                        combined.appendLine(header)
+                        combined.appendLine(text)
+                    }
+                } finally {
+                    runCatching { process.destroy() }
+                }
+            }
         }
+        runCmd("#IP_NEIGH", "/system/bin/ip", "neigh", "show")
+        runCmd("#PROC_ARP", "/system/bin/cat", "/proc/net/arp")
+        val result = combined.toString()
+        return result.takeIf { it.isNotBlank() && (it.contains("HW address") || it.contains("#IP_NEIGH")) }
     }
 
     suspend fun readNeighborTableRaw(gateway: String?): String? = withContext(Dispatchers.IO) {
@@ -159,7 +170,7 @@ class ShizukuArpBridge(private val context: Context) {
                                 raw = if (raw == null) attempt else raw + "\n" + attempt
                                 compatibility = compatibility || legacy
                             }
-                            if (entries.isNotEmpty() && (gateway.isNullOrBlank() || gateway in entries)) {
+                            if (entries.isNotEmpty() && (!legacy || gateway.isNullOrBlank() || gateway in entries)) {
                                 preferCompatibility = legacy
                                 readerPrefs.edit().putBoolean("compatibility", legacy).apply()
                                 break

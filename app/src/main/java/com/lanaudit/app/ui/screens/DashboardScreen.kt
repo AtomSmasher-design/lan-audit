@@ -321,11 +321,19 @@ fun DashboardScreen(
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(
                                 onClick = { showSaveBaselineDialog = true },
-                                enabled = uiState.devices.isNotEmpty(),
+                                enabled = uiState.canSaveBaseline,
                                 modifier = Modifier.weight(1f),
                                 border = BorderStroke(1.dp, AuditColors.Emerald.copy(alpha = 0.5f)),
                                 shape = RoundedCornerShape(10.dp)
-                            ) { Text(if (activeProfile?.baseline != null) "Save New" else "Save Baseline", color = AuditColors.Emerald, maxLines = 1) }
+                            ) { Text(
+                                when {
+                                    uiState.isViewingPastAudit -> "Past Audit"
+                                    uiState.devices.isNotEmpty() && !uiState.canSaveBaseline -> "Audit First"
+                                    activeProfile?.baseline != null -> "Save New"
+                                    else -> "Save Baseline"
+                                },
+                                color = AuditColors.Emerald, maxLines = 1
+                            ) }
                             Button(
                                 onClick = onOpenBaselineComparison,
                                 enabled = activeProfile?.baseline != null,
@@ -345,7 +353,7 @@ fun DashboardScreen(
                     item(key = "card_gateway") {
                         GatewayCard(
                             gateway = gateway,
-                            network = uiState.network,
+                            network = uiState.listNetwork,
                             onOpenRouterAdmin = onOpenRouterAdmin,
                             onOpenGatewayAudit = onOpenRouterDashboard
                         )
@@ -413,10 +421,14 @@ fun DashboardScreen(
                         collapsed = collapsed,
                         onToggleCollapse = { onToggleCardCollapsed(cardId) }
                     ) {
+                        val possibleCamCount = uiState.devices.count { com.lanaudit.app.model.DeviceNames.possibleCamera(it) }
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             StatusPill("${uiState.trustedCount} Trusted", AuditColors.Emerald, AuditColors.EmeraldMuted)
                             StatusPill("${uiState.unknownCount} Unreviewed", AuditColors.TextSecondary, AuditColors.SurfaceElevated)
                             StatusPill("${uiState.cameraCount} Cameras", AuditColors.Purple, AuditColors.PurpleMuted)
+                            if (possibleCamCount > 0) {
+                                StatusPill("$possibleCamCount Possible Camera${if (possibleCamCount == 1) "" else "s"}", AuditColors.Cyan, AuditColors.CyanMuted)
+                            }
                             if (uiState.reviewCount > 0) StatusPill("${uiState.reviewCount} Review", AuditColors.Amber, AuditColors.AmberMuted)
                         }
                         Spacer(Modifier.height(10.dp))
@@ -610,7 +622,7 @@ private fun NetworkControlCard(
                         Text("Show Wi-Fi name", color = AuditColors.Cyan)
                     }
                 } else {
-                    Text("Wi-Fi name unavailable. Check Location is on and reconnect to Wi-Fi.",
+                    Text("Waiting for Android to supply the Wi-Fi name. If it stays blank, check Location is on and reconnect.",
                         style = MaterialTheme.typography.bodySmall, color = AuditColors.TextSecondary)
                 }
             }
@@ -680,7 +692,7 @@ private fun NetworkControlCard(
                     OutlinedButton(onClick = onDiagnoseConnection, modifier = Modifier.weight(1f), shape = RoundedCornerShape(10.dp), contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)) {
                         Icon(Icons.Rounded.HealthAndSafety, contentDescription = null, tint = AuditColors.Emerald, modifier = Modifier.size(15.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Diagnose", maxLines = 1, style = MaterialTheme.typography.labelSmall)
+                        Text("Faults", maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelSmall)
                     }
                     OutlinedButton(onClick = onOpenRouterDashboard, modifier = Modifier.weight(1f), shape = RoundedCornerShape(10.dp), contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)) {
                         Icon(Icons.Rounded.Router, contentDescription = null, tint = AuditColors.Cyan, modifier = Modifier.size(15.dp))
